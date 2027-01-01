@@ -1,0 +1,1 @@
+"""ViolinTranscriber application package."""
