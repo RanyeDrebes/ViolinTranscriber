@@ -12,7 +12,6 @@ from urllib.request import Request, urlopen
 
 import numpy as np
 import soundfile as sf
-from scipy.signal import resample_poly
 
 from app.arrangement.violin_fingering import MAX_POSITION, enumerate_fingerings
 from app.detection.manual_anchors import preserve_manual_anchors
@@ -179,6 +178,8 @@ def match_candidate_with_basic_pitch(
         raise BasicPitchError("Die ausgewählte Audiodatei enthält keine gültigen Audiodaten.")
     mono = audio.mean(axis=1, dtype=np.float64).astype(np.float32)
     if sample_rate != TARGET_SAMPLE_RATE:
+        from scipy.signal import resample_poly
+
         divisor = int(np.gcd(sample_rate, TARGET_SAMPLE_RATE))
         mono = resample_poly(
             mono,

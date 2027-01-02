@@ -21,6 +21,10 @@ Diese Liste erfasst die direkten Pakete sowie wichtige transitive Komponenten. D
 | diffq / diffq-fixed 0.2.4 (transitiv) | Quantisierungsfunktionen, die audio-separator mitinstalliert | CC BY-NC 4.0 | `diffq` wird unter Linux/macOS genutzt, `diffq-fixed` unter Windows. Beide Projektquellen führen CC BY-NC 4.0 an. Linux-Builds kompilieren eine C-Erweiterung; Debian/WSL benötigt passende Python-Header. |
 | FFmpeg (optional, Systempaket) | Audioformat- und Medienunterstützung für audio-separator | LGPL; konkrete Build-Konfiguration kann zusätzliche Komponenten enthalten | Separat über das Betriebssystem installieren; nicht durch `uv sync` installiert. |
 
+## Optionale Videowerkzeuge
+
+FFmpeg dekodiert die Tonspur und schreibt eine WAV. Es gilt dieselbe Prüfung der Build-Optionen wie für die Audiowiedergabe. Die App liefert keine Downloader-Binärdateien mit. Auf ausdrücklichen Wunsch installiert uv Python-Wheels im App-Datenordner. Die Python-Distribution [yt-dlp](https://github.com/yt-dlp/yt-dlp#license) verwendet die Unlicense. Das enthaltene [yt-dlp-ejs](https://github.com/yt-dlp/ejs) kombiniert die Unlicense mit MIT- und ISC-Komponenten. Weitere Python-Abhängigkeiten und die lokal installierte JavaScript-Laufzeit unterliegen ihren eigenen Lizenzen. Bei einer vorausinstallierten CLI sind die Lizenzhinweise der jeweiligen Distribution relevant. Die Rechte am Video und die Nutzungsbedingungen des Anbieters sind separat zu beachten.
+
 ## Separation-Abhängigkeiten
 
 `audio-separator` ist MIT-lizenziert. Die Extras ziehen je nach Plattform ONNX Runtime, PyTorch und weitere native Abhängigkeiten hinzu. Der transitive `diffq`-Code steht unter CC BY-NC 4.0; das muss vor einer kommerziellen Weitergabe geklärt oder durch eine andere Laufzeit ersetzt werden. GPU-Pakete und CUDA-Treiber haben eigene Bedingungen. Vor einem Installer müssen konkrete installierte Versionen und Notices ergänzt werden.

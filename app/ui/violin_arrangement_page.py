@@ -400,8 +400,8 @@ class ViolinArrangementPage(QWidget):
         if model_id != "basic_pitch":
             if find_spec("dettato") is None:
                 status = "Dettato-Laufzeit fehlt · Installationsbefehl steht im Hinweis beim Start"
-            elif self._dettato_model_store.is_installed():
-                status = "Dettato bereit · lokale Noten- und Evidenzprüfung"
+            elif self._dettato_model_store.has_local_files():
+                status = "Dettato lokal vorhanden · Überprüfung vor der Analyse"
             else:
                 status = f"Dettato-Modellgewichte · Download nach Bestätigung (ca. {DETTATO_DOWNLOAD_BYTES_APPROX / 1_000_000:.0f} MB)"
         elif find_spec("onnxruntime") is None:

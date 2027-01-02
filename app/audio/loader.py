@@ -41,6 +41,8 @@ def _bit_depth(subtype: str) -> int | None:
     parts = subtype.rsplit("_", maxsplit=1)
     if len(parts) == 2 and parts[1].isdigit():
         return int(parts[1])
+    if subtype == "FLOAT":
+        return 32
     if subtype == "PCM_U8":
         return 8
     return None

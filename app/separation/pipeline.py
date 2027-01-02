@@ -11,7 +11,6 @@ import shutil
 import time
 
 import numpy as np
-import scipy
 import soundfile as sf
 
 from app.audio.dsp import DSPSettings, process_audio
@@ -311,6 +310,8 @@ def process_saved_stem(
     progress: ProgressCallback | None = None,
 ) -> SavedSeparation:
     """Apply selected classic DSP steps and save new files beside separation runs."""
+    import scipy
+
     source_path = Path(audio_path).expanduser().resolve()
     if not source_path.is_file():
         raise FileNotFoundError(f"Stem-Datei fehlt: {source_path}")

@@ -6,8 +6,6 @@ from dataclasses import dataclass
 from typing import Callable
 
 import numpy as np
-from scipy.ndimage import median_filter
-from scipy.signal import butter, istft, sosfilt, sosfiltfilt, stft
 
 
 ProgressCallback = Callable[[float, str], None]
@@ -63,6 +61,8 @@ def _validate_audio(audio: np.ndarray, sample_rate: int) -> np.ndarray:
 
 
 def _frequency_filter(audio: np.ndarray, sample_rate: int, settings: DSPSettings) -> np.ndarray:
+    from scipy.signal import butter, sosfilt, sosfiltfilt
+
     nyquist = sample_rate / 2.0
     low = settings.low_cut_hz
     high = settings.high_cut_hz
@@ -92,6 +92,8 @@ def _stft_map(
     transform: Callable[[np.ndarray], np.ndarray],
 ) -> np.ndarray:
     """Apply a complex-STFT transform channel by channel with bounded temporaries."""
+    from scipy.signal import stft
+
     frame_size = min(2048, len(audio))
     hop_size = max(1, frame_size // 2)
     overlap = frame_size - hop_size
@@ -120,6 +122,8 @@ def _istft_channel(
     overlap: int,
     sample_count: int,
 ) -> np.ndarray:
+    from scipy.signal import istft
+
     _, reconstructed = istft(
         spectrum,
         fs=sample_rate,
@@ -158,6 +162,9 @@ def _reduce_stationary_noise(audio: np.ndarray, sample_rate: int, strength: floa
 
 
 def _hpss(audio: np.ndarray, sample_rate: int) -> tuple[np.ndarray, np.ndarray]:
+    from scipy.ndimage import median_filter
+    from scipy.signal import stft
+
     frame_size = min(2048, len(audio))
     hop_size = max(1, frame_size // 2)
     overlap = frame_size - hop_size

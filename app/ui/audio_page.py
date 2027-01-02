@@ -327,6 +327,10 @@ class AudioPage(QWidget):
         self.progress.setFixedSize(100, 7)
         self.progress.hide()
         heading.addWidget(self.progress)
+        self.youtube_button = QPushButton(icon("download"), " YouTube → WAV")
+        self.youtube_button.setToolTip("Berechtigtes Video als WAV speichern und als Original laden")
+        self.youtube_button.clicked.connect(self.open_video_import)
+        heading.addWidget(self.youtube_button)
         self.open_button = QPushButton(icon("folder"), " Original öffnen")
         self.open_button.clicked.connect(self.open_original)
         heading.addWidget(self.open_button)
@@ -499,6 +503,17 @@ class AudioPage(QWidget):
         for index, path in enumerate(paths):
             label = f"Vergleich: {path.name} · {path.parent.name}" if index else "Original"
             self._enqueue_load(path.resolve(), label, activate=index == 0)
+
+    def open_video_import(self) -> None:
+        from app.ui.video_import_dialog import VideoImportDialog
+
+        dialog = VideoImportDialog(self)
+        try:
+            if dialog.exec() and dialog.output is not None:
+                self._take_transport()
+                self._enqueue_load(dialog.output.resolve(), "Original", activate=True)
+        finally:
+            dialog.deleteLater()
 
     def open_original(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
@@ -701,6 +716,7 @@ class AudioPage(QWidget):
         path, label = self._load_queue.pop(0)
         self._loading_path = path
         self._pending_label = label
+        self.youtube_button.setEnabled(False)
         self.open_button.setEnabled(False)
         self.compare_button.setEnabled(False)
         self.progress.setVisible(True)
@@ -779,6 +795,7 @@ class AudioPage(QWidget):
         if self._load_queue:
             self._start_next_load()
         else:
+            self.youtube_button.setEnabled(True)
             self.open_button.setEnabled(True)
             self.compare_button.setEnabled(True)
             if self._restore_active_label is not None:

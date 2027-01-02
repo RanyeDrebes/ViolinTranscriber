@@ -26,7 +26,6 @@ from PySide6.QtWidgets import (
 from app.audio.loader import AudioSummary
 from app.detection.dettato_match import DETTATO_DOWNLOAD_BYTES_APPROX, DettatoModelStore
 from app.detection.models import MelodyCandidate, NoteDetectionResult
-from app.detection.pipeline import detect_notes
 from app.ui.design import ElidedLabel, EmptyState, icon
 
 
@@ -43,6 +42,9 @@ class _NoteDetectionThread(QThread):
 
     def run(self) -> None:
         try:
+            # Load the SciPy-backed pipeline on the worker's first analysis.
+            from app.detection.pipeline import detect_notes
+
             weights = None
             if self.store:
                 weights = self.store.ensure_installed(

@@ -2,6 +2,17 @@
 
 ViolinTranscriber verarbeitet lokale Aufnahmen, MIDI, MusicXML und gespeicherte Tabulaturen. Du kannst eine Melodie korrigieren, eine Geigenpartitur erstellen und die aktive Tabulatur als Play-Along-Video exportieren.
 
+## Audio aus einem Video
+
+Über **Audio importieren → YouTube → WAV** gelangst du zum Linkimport. Die App startet maximiert. Das Desktop-Symbol öffnet weiterhin die Dateien aus dem vorhandenen Projektordner.
+
+1. Beim ersten Online-Import bei Bedarf **YouTube-Werkzeug installieren / aktualisieren** wählen. Nur diese Aktion lädt `yt-dlp[default]` mit `uv` in den separaten App-Datenordner `tools/youtube`. Vorhandene Installationen von `yt-dlp` im Suchpfad funktionieren ebenfalls. Für den Linkimport brauchst du [eine unterstützte JavaScript-Laufzeit](https://github.com/yt-dlp/yt-dlp/wiki/EJS) wie Deno ≥ 2.3 oder Node.js ≥ 22. [FFmpeg](https://ffmpeg.org/) wird für die WAV-Konvertierung benötigt.
+2. Füge einen Einzelvideolink ein. Nutze ausschließlich Material, das du gemäß den [YouTube-Bedingungen](https://www.youtube.com/static?template=terms) und den Rechten am Material herunterladen und bearbeiten darfst. Bestätige die Berechtigung und wähle **WAV speichern und öffnen**. Die App fragt nach einem neuen Dateinamen und lädt die fertige WAV als **Original**.
+3. Die beste verfügbare separate Tonspur wird lokal als 32-Bit-Float-WAV decodiert. Abtastrate und Kanalzahl bleiben erhalten. Es gibt keine zusätzliche verlustbehaftete Kodierung. Für die höchste Qualität nutze deine Originalaufnahme, da eine WAV bereits verlorene Details der YouTube-Kompression nicht zurückholt.
+4. Über **Lokales Video …** kannst du eine schon vorhandene Mediendatei ohne Netzwerk mit FFmpeg umwandeln, z. B. einen [Export deines eigenen Videos aus YouTube Studio](https://support.google.com/youtube/answer/56100). In WSL ist das Windows-Laufwerk unter `/mnt/c` erreichbar.
+
+Der Linkimport verwirft Zeitmarken und Playlistparameter, lädt höchstens eine Tonspur (Limit 1 GiB) und verwendet keine Browser-Cookies. Liveübertragungen und geschützte Inhalte werden nicht unterstützt. FFmpeg benötigt zusätzlichen Speicherplatz, bei 48 kHz Stereo ungefähr 1,38 GB pro Stunde. Ein Abbruch entfernt die temporären Audiodateien. Bereits gespeicherte Dateien werden nie überschrieben. Bei Änderungen des Dienstes kann eine Aktualisierung von [yt-dlp](https://github.com/yt-dlp/yt-dlp) nötig sein.
+
 ## Studio-Oberfläche
 
 ![Startansicht mit Audioimport und direktem Zugang zu Noten und Projekten](docs/studio-import.png)
@@ -122,6 +133,8 @@ Bei hörbarem Knistern vergleiche dieselbe Stelle bei 1× in **Audiospuren** und
 
 Wenn das ganze Fenster bei der Wiedergabe stehen bleibt, starte die App mit `VIOLINTRANSCRIBER_PLAYBACK_TRACE=1 uv run python -m app.main`. Der Start meldet den Pfad einer lokalen Datei `/tmp/violintranscriber-playback-<pid>.log`. Die Datei protokolliert Medienstatus, Wiedergabeposition und einen GUI-Herzschlag. Bei einem blockierten Fenster schreibt ein unabhängiger Wächter nach zwei Sekunden den Python-Stack der Oberfläche. Warte nach dem Stillstand einige Sekunden und lies die Datei in einem zweiten Terminal. Ohne diese Umgebungsvariable bleibt die Diagnose ausgeschaltet.
 
+Der [Qualitätsplan](docs/quality-plan.md) enthält Messungen, Abnahmekriterien und die Bewertung von PySide6 und Qt Quick.
+
 ## Projektübersicht
 
 - [Navigation und Projektleiste](app/ui/studio.py), [gemeinsame Bedienelemente](app/ui/design.py) und [Qt-Stile](app/ui/studio.qss)
@@ -204,7 +217,7 @@ Diese Befehle installieren Software, keine Modellgewichte. DirectML ist derzeit 
 
 ## Datenschutz und Originaldateien
 
-Audiodateien und Separation bleiben lokal. Quelldateien werden nicht verändert; erzeugte Stems und Metadaten liegen zunächst im Anwendungsdatenordner und können anschließend exportiert werden.
+Die Analyse und die Separation laufen lokal. Der optionale Linkimport übermittelt beim ausdrücklichen Start die bereinigte Video-ID an YouTube und lädt die Tonspur über dessen Medienserver. Das Einfügen eines Links löst keine Anfrage aus. Beim Installieren des optionalen Werkzeugs kontaktiert uv den konfigurierten Paketindex. Lokale Aufnahmen werden nicht hochgeladen. Quelldateien werden nicht verändert; erzeugte Stems und Metadaten liegen zunächst im Anwendungsdatenordner und können anschließend exportiert werden.
 
 ## Lizenz
 

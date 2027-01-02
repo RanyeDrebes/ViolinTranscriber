@@ -725,7 +725,7 @@ def main() -> int:
         signal_timer.start()
 
         window = MainWindow()
-        window.show()
+        window.showMaximized()
         if interrupted:
             return 130
         return app.exec()
