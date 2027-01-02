@@ -585,6 +585,12 @@ class AudioPage(QWidget):
             raise ValueError("The selected tab source is not an available audio file.")
         if position_seconds < 0:
             raise ValueError("Seek time must not be negative.")
+        pending = self._pending_play_source
+        if pending is not None and pending[0] == source:
+            # A skip during import updates the requested start, retaining play
+            # intent and rate without taking over the currently loaded track.
+            self._pending_play_source = (source, position_seconds, pending[2])
+            return
         self.cancel_pending_playback()
         summary = self.summary_for_path(source)
         if summary is None:
@@ -597,21 +603,19 @@ class AudioPage(QWidget):
         summary = self._summaries.get(self.track_select.currentText())
         limit = summary.duration_seconds if summary is not None else self.player.duration() / 1000
         target = round(min(max(0.0, position_seconds), limit) * 1000)
-        loaded_statuses = (
-            QMediaPlayer.MediaStatus.LoadedMedia,
-            QMediaPlayer.MediaStatus.BufferedMedia,
-            QMediaPlayer.MediaStatus.EndOfMedia,
-        )
-        if self.player.mediaStatus() in loaded_statuses:
-            self._pending_seek_ms = None
-            self.player.setPosition(target)
-        else:
-            self._pending_seek_ms = target
+        self._pending_seek_ms = target
+        self._media_status_changed(self.player.mediaStatus())
 
     @Slot(QMediaPlayer.MediaStatus)
     def _media_status_changed(self, status: QMediaPlayer.MediaStatus) -> None:
+        if status in (QMediaPlayer.MediaStatus.InvalidMedia, QMediaPlayer.MediaStatus.NoMedia):
+            self._pending_seek_ms = None
+            return
+        # With an external audio sink the Qt clock can stay in BufferingMedia
+        # for the entire track. Waiting for BufferedMedia would lose live skips.
         if self._pending_seek_ms is None or status not in (
             QMediaPlayer.MediaStatus.LoadedMedia,
+            QMediaPlayer.MediaStatus.BufferingMedia,
             QMediaPlayer.MediaStatus.BufferedMedia,
             QMediaPlayer.MediaStatus.EndOfMedia,
         ):
@@ -621,7 +625,24 @@ class AudioPage(QWidget):
         self.player.setPosition(target)
 
     def set_playback_speed(self, speed: float) -> None:
+        if self._pending_play_source is not None:
+            if not 0.25 <= speed <= 1.5:
+                raise ValueError("Die Wiedergabegeschwindigkeit muss zwischen 0,25× und 1,5× liegen.")
+            source, seconds, _ = self._pending_play_source
+            self._pending_play_source = (source, seconds, speed)
+            return
         set_player_rate(self.player, speed)
+
+    def has_pending_source_request(self, path: Path) -> bool:
+        """Check whether the requested tab source is still being imported or positioned."""
+        if self._pending_play_source is None and self._pending_seek_source is None and self._pending_seek_ms is None:
+            return False
+        source = path.expanduser().resolve()
+        return (
+            (self._pending_play_source is not None and self._pending_play_source[0] == source)
+            or (self._pending_seek_source is not None and self._pending_seek_source[0] == source)
+            or (self._pending_seek_ms is not None and self.current_audio_path == source)
+        )
 
     def has_pending_load(self) -> bool:
         return self._load_thread is not None or bool(self._load_queue)
@@ -835,7 +856,8 @@ class AudioPage(QWidget):
         self._pending_seek_ms = None
         self.player.stop()
         self._playback_timer.stop()
-        self.set_playback_speed(1.0)
+        # Reset the player without overwriting the tab's queued practice rate.
+        set_player_rate(self.player, 1.0)
         self._play_end_ms = None
         self._volume_scale = playback.volume_scale
         self.set_volume(self.volume_slider.value())

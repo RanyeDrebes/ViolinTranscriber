@@ -196,7 +196,6 @@ class AnimatedTabView(QWidget):
 
     optimize_requested = Signal()
     profile_changed = Signal(object)
-    speed_changed = Signal(float)
     offset_changed = Signal(float)
     loop_start_requested = Signal()
     loop_end_requested = Signal()
@@ -220,13 +219,6 @@ class AnimatedTabView(QWidget):
         self.max_position.valueChanged.connect(self._profile_position_changed)
         self.optimize_button = QPushButton("Fingersatz optimieren")
         self.optimize_button.clicked.connect(self.optimize_requested)
-        self.speed_select = QComboBox()
-        for speed in (0.25, 0.5, 0.75, 1.0, 1.25, 1.5):
-            self.speed_select.addItem(f"{speed:g}×", speed)
-        self.speed_select.setCurrentIndex(3)
-        self.speed_select.currentIndexChanged.connect(
-            lambda index: self.speed_changed.emit(float(self.speed_select.itemData(index)))
-        )
         self.scroll_speed = QDoubleSpinBox()
         self.scroll_speed.setRange(20.0, 400.0)
         self.scroll_speed.setValue(82.0)
@@ -283,8 +275,6 @@ class AnimatedTabView(QWidget):
         toolbar.addWidget(self.profile_select)
         toolbar.addWidget(self.optimize_button)
         toolbar.addStretch()
-        toolbar.addWidget(QLabel("Tempo"))
-        toolbar.addWidget(self.speed_select)
         self.settings_toggle = QPushButton(icon("settings"), "Optionen")
         self.settings_toggle.setCheckable(True)
         toolbar.addWidget(self.settings_toggle)

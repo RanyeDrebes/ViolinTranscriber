@@ -80,7 +80,9 @@ class PlaybackDiagnostics(QObject):
         if player is None or self._players.get(label) is player:
             return
         self._players[label] = player
-        self._log(f"{label} player-attached")
+        self._log(f"{label} player-attached transport={type(player).__name__}")
+        if hasattr(player, "backend_changed"):
+            player.backend_changed.connect(lambda backend: self._log(f"{label} fallback={backend}"))
         player.sourceChanged.connect(lambda source, name=label: self._source_changed(name, source))
         player.mediaStatusChanged.connect(lambda status, name=label: self._media_changed(name, status))
         player.playbackStateChanged.connect(lambda state, name=label: self._state_changed(name, state))

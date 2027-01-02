@@ -5,9 +5,11 @@ import time
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
+from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QApplication
 
 from app.arrangement.violin_fingering import enumerate_fingerings, optimize_fingering
+from app.detection.dettato_match import DettatoEvent
 from app.models.note_sequence import NoteEvent, NoteSequence
 from app.ui.violin_arrangement_page import ViolinArrangementPage
 
@@ -100,6 +102,29 @@ def test_unplayable_selected_note_can_be_shifted_back_into_first_position():
 
     assert page.sequence.events[0].midi_note == 72
     assert page.result is None
+    page.close()
+    app.processEvents()
+
+
+def test_dettato_note_suggestions_are_user_selected_and_reoptimize_fingering():
+    app = QApplication.instance() or QApplication([])
+    page = ViolinArrangementPage()
+    page.set_sequence(_sequence(((69, 0.0, 0.5),)))
+    page._show_dettato_suggestions((DettatoEvent(0.6, 0.9, 71, 0.91, True),))
+
+    assert not page.ai_suggestion_panel.isHidden()
+    assert not page.apply_ai_suggestions_button.isEnabled()
+    page.ai_suggestion_table.item(0, 0).setCheckState(Qt.CheckState.Checked)
+    assert page.apply_ai_suggestions_button.isEnabled()
+    page.apply_ai_suggestions_button.click()
+    _wait_for_fingering(page)
+
+    assert [(note.midi_note, note.start_seconds, note.end_seconds) for note in page.sequence.events] == [
+        (69, 0.0, 0.5),
+        (71, 0.6, 0.9),
+    ]
+    assert page.ai_suggestion_table.rowCount() == 0
+    assert page.sequence.events[-1].is_manual
     page.close()
     app.processEvents()
 

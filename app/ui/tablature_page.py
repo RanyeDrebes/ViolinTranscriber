@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from bisect import bisect_left, bisect_right
+from collections.abc import Callable
 from dataclasses import replace
 from itertools import accumulate
 from pathlib import Path
@@ -13,6 +14,7 @@ from PySide6.QtGui import QColor, QFont, QPainter, QPen
 from PySide6.QtMultimedia import QMediaPlayer
 from PySide6.QtWidgets import (
     QButtonGroup,
+    QCheckBox,
     QComboBox,
     QDoubleSpinBox,
     QFileDialog,
@@ -28,6 +30,8 @@ from PySide6.QtWidgets import (
     QSizePolicy,
     QSlider,
     QSpinBox,
+    QStyle,
+    QStyleOptionSlider,
     QTabWidget,
     QVBoxLayout,
     QWidget,
@@ -91,6 +95,76 @@ class _TabFingeringThread(QThread):
             self.completed.emit(result)
 
 
+class _SeekSlider(QSlider):
+    """Preview a drag locally and request one audio segment on release."""
+
+    def __init__(self) -> None:
+        super().__init__(Qt.Orientation.Horizontal)
+        self.setAccessibleName("Wiedergabeposition")
+        self.setToolTip("Zum Springen klicken oder ziehen · Pfeiltasten für 1 s")
+        self.setTracking(False)
+        self.setSingleStep(1000)
+        self.setPageStep(5000)
+
+    def _drag_to(self, event) -> None:
+        option = QStyleOptionSlider()
+        self.initStyleOption(option)
+        handle = self.style().subControlRect(
+            QStyle.ComplexControl.CC_Slider, option, QStyle.SubControl.SC_SliderHandle, self,
+        )
+        self.setSliderPosition(QStyle.sliderValueFromPosition(
+            self.minimum(), self.maximum(), round(event.position().x() - handle.width() / 2),
+            max(1, self.width() - handle.width()), option.upsideDown,
+        ))
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802
+        if event.button() != Qt.MouseButton.LeftButton:
+            return super().mousePressEvent(event)
+        self.setSliderDown(True)
+        self._drag_to(event)
+        event.accept()
+
+    def mouseMoveEvent(self, event) -> None:  # noqa: N802
+        if not self.isSliderDown():
+            return super().mouseMoveEvent(event)
+        self._drag_to(event)
+        event.accept()
+
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802
+        if event.button() != Qt.MouseButton.LeftButton or not self.isSliderDown():
+            return super().mouseReleaseEvent(event)
+        self._drag_to(event)
+        self.setSliderDown(False)
+        event.accept()
+
+
+class _TabScrollArea(QScrollArea):
+    """Scroll through time with a trackpad, Shift+wheel or a single-row wheel."""
+
+    def wheelEvent(self, event) -> None:  # noqa: N802
+        horizontal = self.horizontalScrollBar()
+        modifiers = event.modifiers()
+        if horizontal.maximum() == 0 or modifiers not in (
+            Qt.KeyboardModifier.NoModifier, Qt.KeyboardModifier.ShiftModifier,
+        ):
+            return super().wheelEvent(event)
+        # Some touchpads only supply pixel deltas, which Qt's wheel handler
+        # can ignore. Keep vertical gestures available for stacked tracks.
+        pixels = event.pixelDelta()
+        motion = pixels if not pixels.isNull() else event.angleDelta()
+        if (abs(motion.y()) > abs(motion.x()) and self.verticalScrollBar().maximum() > 0
+                and modifiers == Qt.KeyboardModifier.NoModifier):
+            return super().wheelEvent(event)
+        delta = motion.x() if abs(motion.x()) > abs(motion.y()) else motion.y()
+        if pixels.isNull():
+            delta = round(delta * ViolinTabCanvas.PIXELS_PER_SECOND / 120)
+        if not delta:
+            super().wheelEvent(event)
+            return
+        horizontal.setSliderPosition(horizontal.value() - delta)
+        event.accept()
+
+
 class ViolinTabCanvas(QWidget):
     activated = Signal()
     scrubbed = Signal(float)
@@ -148,6 +222,10 @@ class ViolinTabCanvas(QWidget):
             height += 32
         self.setFixedHeight(height)
         self.update()
+
+    @property
+    def duration_seconds(self) -> float:
+        return self._latest_ends[-1] if self._latest_ends else 0.0
 
     def _notes_between(self, start: float, end: float) -> tuple[ScoreNote, ...]:
         first = bisect_left(self._latest_ends, start)
@@ -547,6 +625,7 @@ class TablaturePage(QWidget):
         self._clock_mode = "score"
         self._clock_source_path: Path | None = None
         self._audio_player = None
+        self._source_pending: Callable[[Path], bool] | None = None
         self._audio_preparing = False
         self._score_page = None
         self._playback_speed = 1.0
@@ -637,8 +716,13 @@ class TablaturePage(QWidget):
 
         transport_bar = QFrame()
         transport_bar.setObjectName("panel")
-        transport = QHBoxLayout(transport_bar)
-        transport.setContentsMargins(8, 8, 8, 8)
+        controls = QVBoxLayout(transport_bar)
+        controls.setContentsMargins(8, 6, 8, 8)
+        controls.setSpacing(4)
+        timeline = QHBoxLayout()
+        controls.addLayout(timeline)
+        transport = QHBoxLayout()
+        controls.addLayout(transport)
         transport.setSpacing(4)
         self.play_button = icon_button("play", "Tabulatur abspielen", primary=True)
         self.play_button.clicked.connect(self._play_tab_document)
@@ -653,12 +737,44 @@ class TablaturePage(QWidget):
         self.clock_label.setObjectName("time")
         self.clock_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.clock_label.setMinimumWidth(62)
-        transport.addWidget(self.clock_label)
+        timeline.addWidget(self.clock_label)
+        self.skip_back_button = QPushButton("−5 s")
+        self.skip_forward_button = QPushButton("+5 s")
+        self.skip_back_button.clicked.connect(lambda: self._skip(-5))
+        self.skip_forward_button.clicked.connect(lambda: self._skip(5))
+        self.skip_back_button.setAccessibleName("Fünf Sekunden zurück")
+        self.skip_forward_button.setAccessibleName("Fünf Sekunden vor")
+        timeline.addWidget(self.skip_back_button)
+        self.seek_slider = _SeekSlider()
+        self.seek_slider.sliderMoved.connect(lambda ms: self._draw_playhead(ms / 1000))
+        self.seek_slider.valueChanged.connect(lambda ms: self._seek_from_canvas(ms / 1000))
+        timeline.addWidget(self.seek_slider, 1)
+        timeline.addWidget(self.skip_forward_button)
+        self.duration_label = QLabel("00:00.0")
+        self.duration_label.setObjectName("time")
+        timeline.addWidget(self.duration_label)
+        timeline.addSpacing(8)
+        timeline.addWidget(QLabel("Tempo"))
+        self.speed_spin = QSpinBox()
+        self.speed_spin.setRange(25, 150)
+        self.speed_spin.setSingleStep(5)
+        self.speed_spin.setValue(100)
+        self.speed_spin.setSuffix(" %")
+        self.speed_spin.setKeyboardTracking(False)
+        self.speed_spin.setAccessibleName("Wiedergabetempo in Prozent")
+        self.speed_spin.setToolTip("25–150 % · Tonhöhenkorrektur je nach Audioausgabe")
+        self.speed_spin.valueChanged.connect(lambda percent: self._set_playback_speed(percent / 100))
+        timeline.addWidget(self.speed_spin)
+        self.normal_speed_button = QPushButton("1×")
+        self.normal_speed_button.setToolTip("Originaltempo wiederherstellen")
+        self.normal_speed_button.clicked.connect(lambda: self.speed_spin.setValue(100))
+        timeline.addWidget(self.normal_speed_button)
         self.play_mode_select = QComboBox()
         self.play_mode_select.addItem("Audioquelle", "audio")
         self.play_mode_select.addItem("Violinvorschau", "violin")
         self.play_mode_select.setToolTip("Lokale Aufnahme oder Violin-MIDI-Vorschau abspielen")
         self.play_mode_select.setFixedWidth(160)
+        self.play_mode_select.currentIndexChanged.connect(self._play_mode_changed)
         transport.addWidget(self.play_mode_select)
         transport.addWidget(QLabel("Lautstärke"))
         self.volume_slider = QSlider(Qt.Orientation.Horizontal)
@@ -697,7 +813,7 @@ class TablaturePage(QWidget):
             transport.addWidget(spin)
         body.addWidget(transport_bar)
 
-        self.scroll = QScrollArea()
+        self.scroll = _TabScrollArea()
         self.scroll.setWidgetResizable(True)
         self.scroll.setFrameShape(QFrame.Shape.NoFrame)
         self._rows = QWidget()
@@ -724,7 +840,19 @@ class TablaturePage(QWidget):
         info.setWordWrap(True)
         info.setToolTip("Ziehen zum Verschieben, am Rand ziehen für die Dauer. Bei kurzen Noten "
                         "Umschalt halten. Strg+C und Strg+V kopieren und wiederholen die Note.")
-        lanes.addWidget(info)
+        navigation = QHBoxLayout()
+        navigation.addWidget(info, 1)
+        self.follow_check = QCheckBox("Abspielkopf folgen")
+        self.follow_check.setChecked(True)
+        self.follow_check.setToolTip(
+            "Seitliches Scrollen schaltet das Mitlaufen aus. Zum Abspielkopf zurückkehren: wieder einschalten."
+        )
+        self.follow_check.toggled.connect(self._follow_playhead)
+        navigation.addWidget(self.follow_check)
+        lanes.addLayout(navigation)
+        horizontal = self.scroll.horizontalScrollBar()
+        horizontal.sliderPressed.connect(lambda: self.follow_check.setChecked(False))
+        horizontal.actionTriggered.connect(lambda _action: self.follow_check.setChecked(False))
         editor_body.addLayout(lanes, 1)
         self.inspector = self._build_note_inspector()
         editor_body.addWidget(self.inspector)
@@ -742,7 +870,6 @@ class TablaturePage(QWidget):
         self.display_tabs.currentChanged.connect(lambda index: self.inspector_toggle.setVisible(index == 0))
         self.animated_view.optimize_requested.connect(self._optimize_active_track)
         self.animated_view.profile_changed.connect(self._set_profile)
-        self.animated_view.speed_changed.connect(self._set_playback_speed)
         self.animated_view.offset_changed.connect(self._set_sync_offset)
         self.animated_view.canvas.seek_requested.connect(self._seek_from_canvas)
         self.animated_view.loop_start_requested.connect(self._set_loop_start)
@@ -1186,6 +1313,7 @@ class TablaturePage(QWidget):
             self._save_library()
 
     def _refresh_controls(self) -> None:
+        self._update_timeline()
         self._update_ready_controls()
         self._update_reset_all_enabled()
         self._update_copy_paste_controls()
@@ -1368,13 +1496,26 @@ class TablaturePage(QWidget):
         self.canvas.setFocus(Qt.FocusReason.OtherFocusReason)
 
     def _seek_from_canvas(self, seconds: float) -> None:
-        self._draw_playhead(seconds)
-        if self.document is not None and self._note_clipboard is not None:
+        if self.document is None:
+            return
+        end = self.seek_slider.maximum() / 1000
+        seconds = max(0.0, seconds)
+        if self._clock_timer.isActive() and seconds >= end:
+            seconds = end
+            self._pause_tab_playback()
+        if self._loop_enabled and not self._loop_start_seconds <= seconds < self._loop_end_seconds:
+            self.loop_check.setChecked(False)
+        self._loop_pending = False
+        self.set_playhead(seconds)
+        if self._note_clipboard is not None:
             self._paste_cursor_beat = seconds * self.document.settings.tempo_bpm / 60.0
+        # While editing, keep the insertion cursor in the empty space after
+        # the last note. There is no preview audio to reposition there.
+        if seconds > end:
+            return
         audio_suffixes = {".wav", ".mp3", ".flac", ".ogg"}
         if (
-            self.document is not None
-            and self.play_mode_select.currentData() == "audio"
+            self.play_mode_select.currentData() == "audio"
             and self.document.source_path.suffix.lower() in audio_suffixes
             and self.document.source_path.is_file()
         ):
@@ -1383,7 +1524,7 @@ class TablaturePage(QWidget):
             self.audio_seek_requested.emit(
                 str(self._clock_source_path), max(0.0, seconds - self._sync_offset_seconds),
             )
-        elif self.document is not None:
+        else:
             self._clock_mode = "score"
             self._clock_source_path = None
             self.seek_requested.emit(self.document, max(0.0, seconds))
@@ -1549,6 +1690,9 @@ class TablaturePage(QWidget):
             self.play_button,
             self.pause_button,
             self.stop_button,
+            self.seek_slider,
+            self.skip_back_button,
+            self.skip_forward_button,
         ):
             control.setEnabled(ready)
 
@@ -1955,22 +2099,54 @@ class TablaturePage(QWidget):
             + "\n".join(missing_lines),
         )
 
+    @staticmethod
+    def _time_text(seconds: float) -> str:
+        tenths = int(seconds * 10)
+        return f"{tenths // 600:02}:{tenths % 600 / 10:04.1f}"
+
+    def _play_mode_changed(self) -> None:
+        if self._clock_timer.isActive():
+            self._pause_tab_playback()
+        self._update_timeline()
+
+    def _update_timeline(self) -> None:
+        duration = self.canvas.duration_seconds
+        if (self.document and self.play_mode_select.currentData() == "audio"
+                and isinstance(self._audio_player, QMediaPlayer)):
+            path = self.document.source_path.expanduser().resolve()
+            if self._audio_player.property("originalSource") == str(path):
+                length = self._audio_player.duration()
+                if length > 0:
+                    duration = max(0.0, length / 1000 + self._sync_offset_seconds)
+        with QSignalBlocker(self.seek_slider):
+            self.seek_slider.setRange(0, round(duration * 1000))
+            self.seek_slider.setValue(round(self._playhead * 1000))
+        self.duration_label.setText(self._time_text(duration))
+
+    def _skip(self, seconds: float) -> None:
+        self._seek_from_canvas(min(self._playhead + seconds, self.seek_slider.maximum() / 1000))
+
     def _draw_playhead(self, seconds: float) -> None:
         self._playhead = max(0.0, seconds)
-        tenths = int(self._playhead * 10)
-        self.clock_label.setText(f"{tenths // 600:02}:{tenths % 600 / 10:04.1f}")
+        self.clock_label.setText(self._time_text(self._playhead))
+        if not self.seek_slider.isSliderDown():
+            with QSignalBlocker(self.seek_slider):
+                self.seek_slider.setValue(round(self._playhead * 1000))
         for canvas in self._canvases.values():
             canvas.set_playhead(self._playhead)
         self.animated_view.set_time(self._playhead)
 
     def set_playhead(self, seconds: float) -> None:
         """Display a timestamp. Notifications from other pages must never start audio."""
-        if self._switching or self.canvas._seek_pending:
+        if self._switching or self.canvas._seek_pending or self.seek_slider.isSliderDown():
             return
         self._draw_playhead(seconds)
-        if self.document is None:
+        self._follow_playhead()
+
+    def _follow_playhead(self) -> None:
+        if self.document is None or not self.follow_check.isChecked():
             return
-        playhead_x = self.canvas.LEFT + max(0.0, seconds) * self.canvas.PIXELS_PER_SECOND
+        playhead_x = self.canvas.LEFT + self._playhead * self.canvas.PIXELS_PER_SECOND
         viewport_width = self.scroll.viewport().width()
         horizontal = self.scroll.horizontalScrollBar()
         current_left = horizontal.value()
@@ -1981,9 +2157,10 @@ class TablaturePage(QWidget):
             horizontal.setValue(max(0, min(horizontal.maximum(), target)))
 
     def _play_tab_document(self) -> None:
-        if self.document is None or not self.document.notes:
+        if self.document is None or not self.document.notes or self._clock_timer.isActive():
             return
-        end = max(note.end_beat for note in self.document.notes) * 60 / self.document.settings.tempo_bpm
+        self._update_timeline()
+        end = self.seek_slider.maximum() / 1000
         seconds = self._playhead if self._playhead < end else 0.0
         self._loop_pending = False
         if self.play_mode_select.currentData() == "audio":
@@ -2005,11 +2182,17 @@ class TablaturePage(QWidget):
             self.play_requested.emit(self.document)
         self._clock_timer.start()
 
-    def set_playback_clock(self, audio_player, score_page) -> None:
+    def set_playback_clock(
+        self, audio_player, score_page, source_pending: Callable[[Path], bool] | None = None,
+    ) -> None:
         self._audio_player = audio_player
         self._score_page = score_page
+        self._source_pending = source_pending
         if hasattr(audio_player, "stream_preparing"):
             audio_player.stream_preparing.connect(self._set_audio_preparing)
+        if isinstance(audio_player, QMediaPlayer):
+            audio_player.durationChanged.connect(self._update_timeline)
+        self._update_timeline()
 
     def _set_audio_preparing(self, preparing: bool) -> None:
         self._audio_preparing = bool(preparing)
@@ -2059,11 +2242,15 @@ class TablaturePage(QWidget):
         )
 
     def _poll_playback_clock(self) -> None:
-        if not self._clock_timer.isActive() or self._switching or self.canvas._seek_pending:
+        if (not self._clock_timer.isActive() or self._switching
+                or self.canvas._seek_pending or self.seek_slider.isSliderDown()):
             return
         if self._clock_mode == "audio":
             # A requested stem can still be loading while a different file plays.
             if not self._matches_audio_source():
+                if (self._source_pending and self._clock_source_path
+                        and not self._source_pending(self._clock_source_path)):
+                    self.release_playback()
                 return
             # paplay playback starts after a temporary WAV has been rendered.
             # Keep ownership of the tab clock during this short preparation.
@@ -2083,6 +2270,9 @@ class TablaturePage(QWidget):
                 return
             offset = 0.0
         if player.playbackState() != QMediaPlayer.PlaybackState.PlayingState:
+            if (self._clock_mode == "audio" and self._source_pending and self._clock_source_path
+                    and self._source_pending(self._clock_source_path)):
+                return
             self.release_playback()
             return
         seconds = player.position() / 1000.0 + offset
@@ -2098,8 +2288,12 @@ class TablaturePage(QWidget):
                 return
         self.set_playhead(seconds)
 
+    def set_score_playhead(self, seconds: float) -> None:
+        if not self._clock_timer.isActive() or self._clock_mode == "score":
+            self.set_playhead(seconds)
+
     def set_audio_playhead(self, milliseconds: int) -> None:
-        if self._matches_audio_source():
+        if self._matches_audio_source() and not self._audio_preparing:
             self.set_playhead(milliseconds / 1000.0 + self._sync_offset_seconds)
 
     def _pause_tab_playback(self) -> None:
@@ -2126,6 +2320,7 @@ class TablaturePage(QWidget):
 
     def _set_sync_offset(self, seconds: float) -> None:
         self._sync_offset_seconds = seconds
+        self._update_timeline()
         if self._matches_audio_source():
             self.set_playhead(self._audio_player.position() / 1000.0 + seconds)
 

@@ -91,6 +91,7 @@ class MainWindow(QMainWindow):
         self.separation_page.stem_selected.connect(self._open_separated_stem)
         self.separation_page.result_removed.connect(self.audio_page.remove_comparisons_from_folder)
         self.note_detection_page.editor_requested.connect(self._open_note_editor)
+        self.note_detection_page.violin_requested.connect(self._arrange_candidate)
         self.score_page.edit_melody_requested.connect(lambda: self._show_page(4))
         self.score_page.edit_fingering_requested.connect(lambda: self._show_page(5))
         self.tablature_page.edit_melody_requested.connect(lambda: self._show_page(4))
@@ -106,7 +107,7 @@ class MainWindow(QMainWindow):
         self.score_page.score_changed.connect(self.tablature_page.set_document)
         self.tablature_page.tab_document_changed.connect(self.playalong_page.set_document)
         self.playalong_page.set_document(self.tablature_page.document)
-        self.score_page.playhead_changed.connect(self.tablature_page.set_playhead)
+        self.score_page.playhead_changed.connect(self.tablature_page.set_score_playhead)
         self.tablature_page.play_requested.connect(self.score_page.play_document)
         self.tablature_page.seek_requested.connect(self.score_page.seek_document)
         self.tablature_page.pause_requested.connect(self.score_page.pause_score)
@@ -118,7 +119,9 @@ class MainWindow(QMainWindow):
         self.tablature_page.audio_speed_requested.connect(self.audio_page.set_playback_speed)
         self.tablature_page.score_speed_requested.connect(self.score_page.set_playback_speed)
         self.audio_page.position_changed.connect(self.tablature_page.set_audio_playhead)
-        self.tablature_page.set_playback_clock(self.audio_page.player, self.score_page)
+        self.tablature_page.set_playback_clock(
+            self.audio_page.player, self.score_page, self.audio_page.has_pending_source_request,
+        )
         self.audio_page.standalone_playback_requested.connect(self.tablature_page.release_playback)
         self.score_page.standalone_playback_requested.connect(self.tablature_page.release_playback)
         self.score_page.standalone_playback_requested.connect(self.audio_page.pause_playback)
@@ -126,6 +129,8 @@ class MainWindow(QMainWindow):
         self.model_manager_page.models_changed.connect(self.separation_page._refresh_models)
         self.separation_page.models_changed.connect(self.model_manager_page.refresh)
         self.model_manager_page.model_selected.connect(self._select_model_for_separation)
+        if hasattr(self.audio_page.player, "backend_changed"):
+            self.audio_page.player.backend_changed.connect(self.settings_page.set_audio_backend)
         self.settings_page.playback_volume_changed.connect(self.audio_page.set_volume)
         self.settings_page.playback_volume_changed.connect(self.score_page.set_volume)
         self.settings_page.playback_volume_changed.connect(self.tablature_page.set_volume)
@@ -632,12 +637,25 @@ class MainWindow(QMainWindow):
         self._show_page(0)
         self.audio_page.open_comparison_file(path, label)
 
+    def _arrange_candidate(self, summary, candidate) -> None:
+        page = self.violin_arrangement_page
+        if page.has_running_job():
+            self._show_page(5)
+            self.statusBar().showMessage("Warte, bis die laufende Geigenberechnung abgeschlossen ist.", 5000)
+            return
+        self._load_melody(summary, candidate)
+        self._show_page(5)
+        page.calculate_fingering()
+
     def _open_note_editor(self, summary, candidate) -> None:
+        self._load_melody(summary, candidate)
+        self._show_page(4)
+
+    def _load_melody(self, summary, candidate) -> None:
         # Don't save temporary copies of the previous score at the new tempo.
         with QSignalBlocker(self.score_page):
             self.score_page.set_analysis_suggestions(*self.note_detection_page.score_suggestions())
         self.note_editor_page.load_candidate(summary, candidate)
-        self._show_page(4)
 
     def closeEvent(self, event) -> None:  # noqa: N802 - Qt API
         if self.audio_page.has_pending_load():

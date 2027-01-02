@@ -53,11 +53,11 @@ def test_render_command_prepares_timestamped_wav_and_preserves_pitch(tmp_path):
     output = tmp_path / "segment.wav"
     normal = paplay_player._render_wav_command(source, 1250, 1.0, 44_100, output, 1)
     assert normal[normal.index("-ss") + 1] == "1.250000"
-    assert normal[normal.index("-af") + 1] == "pan=stereo|c0=c0|c1=c0"
+    assert normal[normal.index("-af") + 1] == "pan=stereo|c0=c0|c1=c0,afade=t=in:st=0:d=0.008"
     assert normal[-2:] == ["-y", str(output)]
 
     slow = paplay_player._render_wav_command(source, 0, 0.25, 44_100, output)
-    assert slow[slow.index("-af") + 1] == "atempo=0.5,atempo=0.5"
+    assert slow[slow.index("-af") + 1] == "atempo=0.5,atempo=0.5,afade=t=in:st=0:d=0.008"
 
 
 def test_paplay_stream_plays_wav_file_directly_at_normal_speed(tmp_path, monkeypatch):
@@ -105,6 +105,7 @@ def test_paplay_seek_renders_segment_to_file_before_playback(tmp_path, monkeypat
     segment = sf.info(segment_path)
     assert segment.samplerate == sample_rate
     assert segment.channels == 2
+    assert segment.subtype == "PCM_16"
     assert 0 < segment.frames < sample_rate
     assert "--raw" not in stream.paplay_command
     assert not args.exists()
@@ -150,7 +151,7 @@ def test_paplay_transport_aligns_qt_clock_after_each_prepare(tmp_path, monkeypat
     streams = []
 
     class FakeStream:
-        def __init__(self, path, position_ms, rate, actual_rate, latency_ms, gain, channels, ready, finished, *, direct_wav_start=False):
+        def __init__(self, path, position_ms, rate, actual_rate, latency_ms, gain, channels, ready, finished, *, direct_wav_start=False, windows=False):
             self.arguments = (path, position_ms, rate, actual_rate, latency_ms, gain, channels, direct_wav_start)
             self.position_ms = position_ms
             self._ready = ready
@@ -263,4 +264,24 @@ def test_paplay_transport_aligns_qt_clock_after_each_prepare(tmp_path, monkeypat
     player.pause()
     assert streams[3].stopped
     assert player.playbackState() == QMediaPlayer.PlaybackState.PausedState
+    player.stop()
+
+    float_source = tmp_path / "float-source.wav"
+    sf.write(float_source, np.zeros(sample_rate, dtype=np.float32), sample_rate, subtype="FLOAT")
+    player.setSource(QUrl.fromLocalFile(str(float_source)))
+    deadline = time.monotonic() + 3
+    while player.mediaStatus() not in (
+        QMediaPlayer.MediaStatus.LoadedMedia,
+        QMediaPlayer.MediaStatus.BufferedMedia,
+        QMediaPlayer.MediaStatus.BufferingMedia,
+    ) and time.monotonic() < deadline:
+        app.processEvents()
+        time.sleep(0.01)
+    player.play()
+    deadline = time.monotonic() + 1
+    while len(streams) < 5 and time.monotonic() < deadline:
+        app.processEvents()
+        time.sleep(0.01)
+    assert len(streams) == 5
+    assert not streams[4].arguments[7]
     player.stop()

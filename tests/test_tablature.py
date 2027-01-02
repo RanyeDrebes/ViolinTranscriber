@@ -7,7 +7,8 @@ from unittest.mock import MagicMock
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import pytest
-from PySide6.QtCore import QObject, QPoint, Qt, Signal
+from PySide6.QtCore import QObject, QPoint, QPointF, Qt, Signal
+from PySide6.QtGui import QWheelEvent
 from PySide6.QtMultimedia import QMediaPlayer
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QMessageBox
@@ -150,6 +151,183 @@ def test_violin_loop_cannot_seek_a_different_arrangement_or_a_paused_preview(edi
     editor._poll_playback_clock()
     assert not editor._clock_timer.isActive()
     player.setPosition.assert_called_once_with(0)
+
+
+def test_manual_sideways_scroll_keeps_playing_until_follow_is_restored(editor):
+    score = MagicMock()
+    score._playback_document = editor.document
+    score._player.playbackState.return_value = QMediaPlayer.PlaybackState.PlayingState
+    score._player.position.return_value = 1200
+    editor.set_playback_clock(None, score)
+    editor.play_button.click()
+    seeks = []
+    editor.seek_requested.connect(lambda _doc, seconds: seeks.append(seconds))
+    bar = editor.scroll.horizontalScrollBar()
+    editor._poll_playback_clock()
+    assert editor.follow_check.isChecked()
+    bar.triggerAction(bar.SliderAction.SliderPageStepAdd)
+    manual = bar.value()
+    assert manual > 0 and not editor.follow_check.isChecked()
+    score._player.position.return_value = 2100
+    editor._poll_playback_clock()
+    editor.set_score_playhead(2.2)
+    assert bar.value() == editor.canvas.viewport_left == manual
+    assert editor.canvas.playhead_seconds == editor.animated_view.canvas.current_time == 2.2
+    assert editor._clock_timer.isActive()
+    editor.follow_check.click()
+    assert bar.value() < manual
+    score._player.position.return_value = 19_000
+    editor._poll_playback_clock()
+    assert bar.value() > manual and editor.follow_check.isChecked()
+    assert not seeks
+    score._player.pause.assert_not_called()
+    score._player.setPosition.assert_not_called()
+
+
+def test_wheel_browses_time_and_shift_wheel_keeps_stacked_tracks_aligned(editor):
+    viewport = editor.scroll.viewport()
+    horizontal = editor.scroll.horizontalScrollBar()
+    vertical = editor.scroll.verticalScrollBar()
+
+    def wheel(modifiers, *, pixels=QPoint(), angle=QPoint(0, -120)):
+        point = viewport.rect().center()
+        event = QWheelEvent(
+            QPointF(point), QPointF(viewport.mapToGlobal(point)), pixels, angle,
+            Qt.MouseButton.NoButton, modifiers, Qt.ScrollPhase.ScrollUpdate, False,
+        )
+        QApplication.sendEvent(viewport, event)
+
+    assert not vertical.maximum()
+    wheel(Qt.KeyboardModifier.NoModifier)
+    assert horizontal.value() == editor.canvas.PIXELS_PER_SECOND
+    assert not editor.follow_check.isChecked()
+    editor.follow_check.click()
+    wheel(Qt.KeyboardModifier.NoModifier, pixels=QPoint(-57, 0), angle=QPoint())
+    assert horizontal.value() == 57 and not editor.follow_check.isChecked()
+    editor.duplicate_button.click()
+    editor.resize(1000, 640)
+    QApplication.processEvents()
+    assert vertical.maximum() > 0
+    editor.follow_check.click()
+    vertical.setValue(0)
+    wheel(Qt.KeyboardModifier.NoModifier)
+    assert vertical.value() > 0 and editor.follow_check.isChecked()
+    top = vertical.value()
+    wheel(Qt.KeyboardModifier.ShiftModifier)
+    assert vertical.value() == top
+    assert not editor.follow_check.isChecked()
+    assert all(canvas.viewport_left == horizontal.value() > 0 for canvas in editor._canvases.values())
+
+
+def test_timeline_scrub_previews_locally_and_seeks_once_on_release(editor):
+    requests = []
+    editor.seek_requested.connect(lambda _doc, seconds: requests.append(seconds))
+    slider = editor.seek_slider
+    score = MagicMock()
+    score._playback_document = editor.document
+    score._player.playbackState.return_value = QMediaPlayer.PlaybackState.PlayingState
+    score._player.position.return_value = 1200
+    editor.set_playback_clock(None, score)
+    editor.play_button.click()
+    requests.clear()
+    editor._poll_playback_clock()
+    assert slider.value() == 1200
+    y = slider.height() // 2
+    QTest.mousePress(slider, Qt.MouseButton.LeftButton, pos=QPoint(slider.width() // 4, y))
+    QTest.mouseMove(slider, QPoint(slider.width() // 2, y))
+    editor.set_score_playhead(1.25)
+    editor._poll_playback_clock()
+    assert not requests
+    assert editor._playhead == pytest.approx(slider.maximum() / 2000, abs=0.1)
+    QTest.mouseRelease(slider, Qt.MouseButton.LeftButton, pos=QPoint(slider.width() // 2, y))
+    assert requests == [pytest.approx(slider.maximum() / 2000, abs=0.1)]
+    assert editor._clock_timer.isActive()
+    assert editor.canvas.playhead_seconds == editor.animated_view.canvas.current_time == requests[0]
+    QTest.keyClick(slider, Qt.Key.Key_Left)
+    assert requests[-1] == pytest.approx(requests[0] - 1.0)
+    editor.skip_forward_button.click()
+    assert requests[-1] == pytest.approx(requests[0] + 4)
+    editor.skip_back_button.click()
+    assert requests[-1] == pytest.approx(requests[0] - 1.0)
+
+
+def test_violin_skip_and_speed_retain_clock_during_output_restart(editor):
+    from app.ui.score_page import ScorePage
+
+    score = ScorePage()
+    player = MagicMock()
+    score._player = player
+    score._playback_document = editor.document
+    player.mediaStatus.return_value = QMediaPlayer.MediaStatus.BufferingMedia
+    player.playbackState.return_value = QMediaPlayer.PlaybackState.PlayingState
+    player.position.return_value = 1000
+    player.playbackRate.return_value = 1.0
+    editor.seek_requested.connect(score.seek_document)
+    editor.score_speed_requested.connect(score.set_playback_speed)
+    editor.set_playback_clock(None, score)
+    try:
+        editor.play_button.click()
+        editor._poll_playback_clock()
+        editor.skip_forward_button.click()
+        player.setPosition.assert_called_with(6000)
+        assert score._pending_seek_ms is None
+        score._audio_stream_preparing(True)
+        player.playbackState.return_value = QMediaPlayer.PlaybackState.PausedState
+        editor._poll_playback_clock()
+        assert editor._clock_timer.isActive()
+        editor.speed_spin.setValue(70)
+        player.setPlaybackRate.assert_called_with(0.7)
+        editor.seek_slider.setValue(4300)
+        player.setPosition.assert_called_with(4300)
+        player.position.return_value = 4300
+        player.playbackState.return_value = QMediaPlayer.PlaybackState.PlayingState
+        score._audio_stream_preparing(False)
+        editor._poll_playback_clock()
+        assert editor._playhead == pytest.approx(4.3)
+        editor.pause_button.click()
+        editor.skip_forward_button.click()
+        assert not editor._clock_timer.isActive()
+        player.play.assert_not_called()
+        editor.play_button.click()
+        player.setPosition.assert_called_with(9300)
+        assert score._playback_speed == 0.7
+        editor.normal_speed_button.click()
+        assert score._playback_speed == 1
+    finally:
+        editor.release_playback()
+        score._player = None
+        score.close()
+
+
+def test_audio_skip_and_tempo_use_track_time_and_reset_loop_outside_section(editor):
+    source = editor.document.source_path
+    source.touch()
+    player = MagicMock()
+    player.property.return_value = str(source.resolve())
+    player.playbackState.return_value = QMediaPlayer.PlaybackState.PlayingState
+    player.position.return_value = 3000
+    editor.set_playback_clock(player, None)
+    editor.play_mode_select.setCurrentIndex(editor.play_mode_select.findData("audio"))
+    editor._set_sync_offset(0.2)
+    seeks, starts, rates = [], [], []
+    editor.audio_seek_requested.connect(lambda path, sec: seeks.append((path, sec)))
+    editor.audio_play_requested.connect(lambda *args: starts.append(args))
+    editor.audio_speed_requested.connect(rates.append)
+    editor.speed_spin.setValue(75)
+    editor.play_button.click()
+    assert starts == [(str(source.resolve()), 0.0, 0.75)]
+    editor._poll_playback_clock()
+    editor.loop_end_spin.setValue(4)
+    editor.loop_check.setChecked(True)
+    editor.skip_forward_button.click()
+    assert not editor.loop_check.isChecked()
+    assert seeks == [(str(source.resolve()), pytest.approx(8.0))]
+    editor.set_score_playhead(0.0)
+    assert editor._playhead == pytest.approx(8.2)
+    editor.speed_spin.setValue(125)
+    editor.normal_speed_button.click()
+    assert rates == [1.25, 1.0]
+    assert len(starts) == 1
 
 
 def test_violin_clock_waits_for_preview_render_and_media_start(editor):

@@ -204,6 +204,7 @@ def test_paplay_output_can_be_selected_without_changing_normal_qt_playback(monke
 def test_wslg_automatically_uses_paplay_only_when_local_runtime_is_available(monkeypatch):
     monkeypatch.delenv("VIOLINTRANSCRIBER_AUDIO_BACKEND", raising=False)
     monkeypatch.delenv("QT_QPA_PLATFORM", raising=False)
+    monkeypatch.delenv("WSL_INTEROP", raising=False)
     monkeypatch.setenv("PULSE_SERVER", "unix:/mnt/wslg/PulseServer")
     monkeypatch.setattr("app.ui.playback.shutil.which", lambda command: f"/usr/bin/{command}")
     assert selected_audio_backend() == "paplay"

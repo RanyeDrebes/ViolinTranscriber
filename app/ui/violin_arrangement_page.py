@@ -11,6 +11,7 @@ from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
+    QFrame,
     QHeaderView,
     QStackedWidget,
     QTabWidget,
@@ -46,11 +47,12 @@ from app.detection.basic_pitch_match import (
 )
 from app.detection.dettato_match import (
     DETTATO_DOWNLOAD_BYTES_APPROX,
+    DettatoEvent,
     DettatoMatch,
     DettatoModelStore,
     match_sequence_with_dettato,
 )
-from app.models.note_sequence import NoteSequence
+from app.models.note_sequence import NoteEvent, NoteSequence
 from app.tablature.events import finger_symbol_for_grip
 from app.ui.design import EmptyState
 from app.ui.editor_widgets import EditorHeader, Inspector, icon_button
@@ -82,7 +84,7 @@ class _AIMatchThread(QThread):
     def run(self) -> None:
         try:
             progress = lambda fraction, label: self.progress_changed.emit(fraction, label)
-            if self.model_id == "dettato":
+            if self.model_id in ("dettato", "dettato_melody"):
                 weights_directory = self.dettato_store.ensure_installed(
                     approved=self.download_approved,
                     progress=progress,
@@ -92,6 +94,7 @@ class _AIMatchThread(QThread):
                     self.sequence,
                     weights_directory,
                     minimum_duration_seconds=self.minimum_duration_seconds,
+                    follow_melody=self.model_id == "dettato_melody",
                     progress=progress,
                     cancelled=self.isInterruptionRequested,
                 )
@@ -123,13 +126,18 @@ class _FingeringThread(QThread):
         super().__init__()
         self.sequence = sequence
 
+    def _progress(self, fraction: float) -> None:
+        if self.isInterruptionRequested():
+            raise InterruptedError("Fingersatzberechnung abgebrochen.")
+        self.progress_changed.emit(fraction)
+
     def run(self) -> None:
         try:
             result = optimize_fingering(
                 self.sequence,
                 maximum_paths=3,
                 maximum_position=MAX_POSITION,
-                progress=self.progress_changed.emit,
+                progress=self._progress,
             )
         except Exception as exc:
             self.failed.emit(str(exc))
@@ -151,6 +159,7 @@ class ViolinArrangementPage(QWidget):
         self.selected_note_id: str | None = None
         self._ai_thread: _AIMatchThread | None = None
         self._ai_sequence_snapshot: NoteSequence | None = None
+        self._ai_suggestions: tuple[DettatoEvent, ...] = ()
         self._fingering_thread: _FingeringThread | None = None
         self._fingering_sequence_snapshot: NoteSequence | None = None
         app_data = Path(
@@ -171,7 +180,7 @@ class ViolinArrangementPage(QWidget):
             "Bevorzugt kleine Bewegungen und wenige Saitenwechsel."
         )
         self.calculate_button.setEnabled(False)
-        self.calculate_button.clicked.connect(self._calculate)
+        self.calculate_button.clicked.connect(self.calculate_fingering)
         header.addWidget(self.calculate_button)
         root.addLayout(header)
 
@@ -271,7 +280,8 @@ class ViolinArrangementPage(QWidget):
             "Dettato nutzt Notennachbarschaft, Beatposition und Audioevidenz für Korrekturen und Ausreißer. "
             "Der Abgleich verwendet die bearbeitete Geigenmelodie aus dieser Ansicht und gleicht ihre Noten "
             "in zeitlicher Reihenfolge mit der Audiodatei ab. Schwache, sehr kurze und nicht passende Ereignisse "
-            "werden verworfen; neue Modellnoten werden nicht automatisch ergänzt. Das Modell hört den Vollmix "
+            "werden verworfen; starke Dettato-Zusatznoten erscheinen anschließend einzeln zum Prüfen. "
+            "Das Modell hört die verknüpfte Spur "
             "und kann daher die ursprüngliche Instrumentenstimme nicht sicher isolieren. Erkannte Korrekturen "
             "und entfernte Töne werden danach mit neuen spielbaren Saiten- und Fingersatzpfaden arrangiert. "
             "Manuelle Griffänderungen bitte anschließend prüfen, da die Griffpfade neu optimiert werden."
@@ -281,8 +291,12 @@ class ViolinArrangementPage(QWidget):
         ai.body.addWidget(ai_info)
         self.ai_model_select = QComboBox()
         self.ai_model_select.addItem("Dettato", "dettato")
+        self.ai_model_select.addItem("Dettato · Melodie", "dettato_melody")
         self.ai_model_select.addItem("Basic Pitch", "basic_pitch")
-        self.ai_model_select.setToolTip("Dettato prüft den musikalischen Kontext. Basic Pitch benötigt weniger Speicher.")
+        self.ai_model_select.setToolTip(
+            "Dettato prüft Tonhöhe und Oktave. Melodie prüft zusätzlich Tonhöhen zwischen zwei "
+            "bestätigten Nachbarn. Basic Pitch benötigt weniger Speicher."
+        )
         self.ai_model_select.currentIndexChanged.connect(self._refresh_ai_model_status)
         ai.field("Modell", self.ai_model_select)
         self.minimum_duration_select = QComboBox()
@@ -304,7 +318,6 @@ class ViolinArrangementPage(QWidget):
         self.ai_model_status.setWordWrap(True)
         ai.body.addWidget(self.ai_model_status)
         self._refresh_ai_model_status()
-        ai.body.addStretch()
         self.ai_match_button = QPushButton("Mit Audio abgleichen")
         self.ai_match_button.setToolTip(
             "Prüft die arrangierten Noten anhand ihrer Audiodatei und berechnet die Fingersätze neu."
@@ -317,6 +330,35 @@ class ViolinArrangementPage(QWidget):
         self.ai_cancel_button.setVisible(False)
         self.ai_cancel_button.clicked.connect(self._cancel_ai_match)
         ai.body.addWidget(self.ai_cancel_button)
+        self.ai_suggestion_panel = QFrame()
+        self.ai_suggestion_panel.setObjectName("infoCard")
+        self.ai_suggestion_panel.setVisible(False)
+        suggestion_layout = QVBoxLayout(self.ai_suggestion_panel)
+        suggestion_layout.setContentsMargins(10, 9, 10, 10)
+        suggestion_layout.setSpacing(6)
+        self.ai_suggestion_label = QLabel("Dettato schlägt zusätzliche Noten in freien Stellen vor.")
+        self.ai_suggestion_label.setObjectName("mutedText")
+        self.ai_suggestion_label.setWordWrap(True)
+        suggestion_layout.addWidget(self.ai_suggestion_label)
+        self.ai_suggestion_table = QTableWidget(0, 2)
+        self.ai_suggestion_table.setHorizontalHeaderLabels(("", "Note · Zeit · Länge · Sicherheit"))
+        self.ai_suggestion_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.ai_suggestion_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self.ai_suggestion_table.setMaximumHeight(150)
+        self.ai_suggestion_table.verticalHeader().hide()
+        self.ai_suggestion_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        self.ai_suggestion_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        self.ai_suggestion_table.itemChanged.connect(self._update_ai_suggestion_controls)
+        suggestion_layout.addWidget(self.ai_suggestion_table)
+        self.apply_ai_suggestions_button = QPushButton("Ausgewählte Noten einfügen")
+        self.apply_ai_suggestions_button.setToolTip(
+            "Fügt nur angehakte, hoch bewertete Dettato-Vorschläge ein, die keine vorhandene Note überlappen."
+        )
+        self.apply_ai_suggestions_button.setEnabled(False)
+        self.apply_ai_suggestions_button.clicked.connect(self._apply_ai_suggestions)
+        suggestion_layout.addWidget(self.apply_ai_suggestions_button)
+        ai.body.addWidget(self.ai_suggestion_panel)
+        ai.body.addStretch()
 
         self.fingering_progress = QProgressBar()
         self.fingering_progress.setRange(0, 1000)
@@ -354,8 +396,8 @@ class ViolinArrangementPage(QWidget):
     @Slot(int)
     def _refresh_ai_model_status(self, _index: int = -1) -> None:
         model_id = self.ai_model_select.currentData()
-        self.minimum_duration_select.setEnabled(model_id == "dettato" and self._ai_thread is None)
-        if model_id == "dettato":
+        self.minimum_duration_select.setEnabled(model_id != "basic_pitch" and self._ai_thread is None)
+        if model_id != "basic_pitch":
             if find_spec("dettato") is None:
                 status = "Dettato-Laufzeit fehlt · Installationsbefehl steht im Hinweis beim Start"
             elif self._dettato_model_store.is_installed():
@@ -368,6 +410,8 @@ class ViolinArrangementPage(QWidget):
             status = "Basic Pitch bereit · lokale Inferenz"
         else:
             status = "Basic-Pitch-Modell · Download nach Bestätigung (ca. 0,23 MB)"
+        if model_id == "dettato_melody":
+            status += " · Prüft auch abweichende Tonhöhen anhand beider Nachbartöne."
         self.ai_model_status.setText(status)
 
     @staticmethod
@@ -379,6 +423,7 @@ class ViolinArrangementPage(QWidget):
     def set_sequence(self, sequence: NoteSequence | None) -> None:
         self.sequence = sequence
         self.result = None
+        self._show_dettato_suggestions(())
         self.selected_note_id = None
         self.selected_note_label.setText("Wähle eine Note in der Tabelle aus.")
         self.table.setRowCount(0)
@@ -456,7 +501,7 @@ class ViolinArrangementPage(QWidget):
         self._render_path(paths[selected])
         self.status.setText("Gespeicherte Fingersatzalternativen aus dem Projekt geladen.")
 
-    def _calculate(self) -> None:
+    def calculate_fingering(self) -> None:
         if self.sequence is None or self._fingering_thread is not None:
             return
         sequence = self.sequence
@@ -528,6 +573,7 @@ class ViolinArrangementPage(QWidget):
             and self._ai_thread is None
         )
         self._set_manual_controls_enabled(self.result is not None and self._ai_thread is None)
+        self._update_ai_suggestion_controls()
 
     @Slot()
     def _start_ai_match(self) -> None:
@@ -540,10 +586,12 @@ class ViolinArrangementPage(QWidget):
             return
         if self._ai_thread is not None:
             return
+        self._show_dettato_suggestions(())
         model_id = str(self.ai_model_select.currentData())
-        package_name = "dettato" if model_id == "dettato" else "onnxruntime"
+        use_dettato = model_id != "basic_pitch"
+        package_name = "dettato" if use_dettato else "onnxruntime"
         if find_spec(package_name) is None:
-            extra = "transcription-dettato" if model_id == "dettato" else "transcription-ai"
+            extra = "transcription-dettato" if use_dettato else "transcription-ai"
             QMessageBox.warning(
                 self,
                 "KI-Laufzeit fehlt",
@@ -553,13 +601,13 @@ class ViolinArrangementPage(QWidget):
             )
             return
 
-        store = self._dettato_model_store if model_id == "dettato" else self._ai_model_store
+        store = self._dettato_model_store if use_dettato else self._ai_model_store
         download_approved = store.is_installed()
         if not download_approved:
             model_details = (
                 f"KobiMusic Dettato (Transcriber + Evidence Repairer, ca. "
                 f"{DETTATO_DOWNLOAD_BYTES_APPROX / 1_000_000:.0f} MB, Apache-2.0)"
-                if model_id == "dettato"
+                if use_dettato
                 else f"Spotify Basic Pitch ({MODEL_SIZE_BYTES / 1000:.0f} KB, Apache-2.0)"
             )
             answer = QMessageBox.question(
@@ -630,18 +678,20 @@ class ViolinArrangementPage(QWidget):
             return
 
         self.sequence = match.sequence
+        if isinstance(match, DettatoMatch):
+            self._show_dettato_suggestions(match.suggested_notes)
         self.sequence_changed.emit(self.sequence)
         self.source_label.setText(
             f"{self.sequence.source_path.name} · {len(self.sequence.events)} Noten · "
             f"Revision {self.sequence.revision}"
         )
-        self._calculate()
+        self.calculate_fingering()
         self.ai_model_status.setText(
             f"{match.model_version} · {match.execution_provider} · "
             f"{match.matched_notes} bestätigt, {match.corrected_notes} korrigiert, "
             f"{match.removed_notes} entfernt"
             + (
-                f" · {match.model_inserted_notes} Modellvorschläge nicht übernommen"
+                f" · {match.model_inserted_notes} KI-Inserts, {len(match.suggested_notes)} frei platzierte Vorschläge"
                 if isinstance(match, DettatoMatch)
                 else ""
             )
@@ -649,8 +699,95 @@ class ViolinArrangementPage(QWidget):
         self.status.setText(
             f"Abgleich fertig: {len(match.sequence.events)} von {match.original_note_count} Noten übernommen; "
             f"{match.kept_unconfirmed_notes} nicht modellbestätigte oder manuelle Note(n) behalten. "
-            "Fingersatz wird neu berechnet."
+            + (
+                f"{len(match.suggested_notes)} zusätzliche Note(n) zum Prüfen unten vorgeschlagen. "
+                if isinstance(match, DettatoMatch) and match.suggested_notes
+                else ""
+            )
+            + "Fingersatz wird neu berechnet."
         )
+
+    def _show_dettato_suggestions(self, suggestions: tuple[DettatoEvent, ...]) -> None:
+        self._ai_suggestions = tuple(suggestions)
+        self.ai_suggestion_table.blockSignals(True)
+        self.ai_suggestion_table.setRowCount(len(self._ai_suggestions))
+        for row, event in enumerate(self._ai_suggestions):
+            check = QTableWidgetItem()
+            check.setFlags(
+                Qt.ItemFlag.ItemIsEnabled
+                | Qt.ItemFlag.ItemIsSelectable
+                | Qt.ItemFlag.ItemIsUserCheckable
+            )
+            check.setCheckState(Qt.CheckState.Unchecked)
+            values = (
+                check,
+                QTableWidgetItem(
+                    f"{self._note_name(event.midi_note)} · {event.start_seconds:.2f} s · "
+                    f"{event.duration_seconds:.2f} s · {event.confidence:.0%}"
+                ),
+            )
+            for column, item in enumerate(values):
+                if column:
+                    item.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
+                self.ai_suggestion_table.setItem(row, column, item)
+        self.ai_suggestion_table.blockSignals(False)
+        self.ai_suggestion_panel.setVisible(bool(self._ai_suggestions))
+        self.ai_suggestion_label.setText(
+            f"{len(self._ai_suggestions)} zusätzliche Dettato-Note(n) in freien Stellen. "
+            "Höre die Stelle an und hake nur passende Melodienoten an."
+        )
+        self.apply_ai_suggestions_button.setEnabled(False)
+
+    @Slot()
+    def _update_ai_suggestion_controls(self, *_args) -> None:
+        selected = any(
+            self.ai_suggestion_table.item(row, 0).checkState() == Qt.CheckState.Checked
+            for row in range(self.ai_suggestion_table.rowCount())
+            if self.ai_suggestion_table.item(row, 0) is not None
+        )
+        self.apply_ai_suggestions_button.setEnabled(selected and self._fingering_thread is None)
+
+    @Slot()
+    def _apply_ai_suggestions(self) -> None:
+        if self.sequence is None:
+            return
+        selected = [
+            self._ai_suggestions[row]
+            for row in range(min(self.ai_suggestion_table.rowCount(), len(self._ai_suggestions)))
+            if self.ai_suggestion_table.item(row, 0) is not None
+            and self.ai_suggestion_table.item(row, 0).checkState() == Qt.CheckState.Checked
+        ]
+        if not selected:
+            return
+        existing = list(self.sequence.events)
+        inserted = 0
+        for event in selected:
+            note = NoteEvent.create(
+                event.midi_note,
+                event.start_seconds,
+                min(self.sequence.duration_seconds, event.end_seconds),
+                confidence=event.confidence,
+                is_manual=True,
+            )
+            if any(
+                min(note.end_seconds, current.end_seconds) - max(note.start_seconds, current.start_seconds) > 1e-7
+                for current in existing
+            ):
+                continue
+            existing.append(note)
+            inserted += 1
+        if not inserted:
+            self.status.setText("Die ausgewählten Vorschläge überlappen vorhandene Noten und wurden nicht eingefügt.")
+            return
+        updated = replace(
+            self.sequence,
+            events=tuple(sorted(existing, key=lambda note: (note.start_seconds, note.end_seconds))),
+            revision=self.sequence.revision + 1,
+        )
+        self.set_sequence(updated)
+        self.sequence_changed.emit(updated)
+        self.calculate_fingering()
+        self.status.setText(f"{inserted} geprüfte Dettato-Note(n) eingefügt. Fingersätze werden neu berechnet.")
 
     @Slot(str, str)
     def _on_ai_failed(self, path: str, message: str) -> None:
@@ -677,12 +814,15 @@ class ViolinArrangementPage(QWidget):
             bool(self.sequence and self.result and self.result.paths) and not calculating
         )
         self._set_manual_controls_enabled(bool(self.result and not calculating))
+        self._update_ai_suggestion_controls()
 
     def has_running_job(self) -> bool:
-        return self._ai_thread is not None and self._ai_thread.isRunning()
+        return self._ai_thread is not None or self._fingering_thread is not None
 
     def request_cancel(self) -> None:
         self._cancel_ai_match()
+        if self._fingering_thread is not None:
+            self._fingering_thread.requestInterruption()
 
     @Slot(int)
     def _show_path(self, index: int) -> None:

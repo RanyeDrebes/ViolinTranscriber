@@ -171,6 +171,44 @@ def test_tab_start_waits_for_seekable_media_and_respects_newer_manual_play(track
     assert page.player.position() == 170
 
 
+def test_tab_seek_and_rate_while_importing_keep_latest_start_request(tracks, monkeypatch):
+    page, (original, _, vocals, _) = tracks
+    status = page.player.MediaStatus
+    monkeypatch.setattr(page.player, "mediaStatus", lambda: status.LoadingMedia)
+    page.play_source(str(vocals), 0.1, 0.5)
+    page.seek_source(str(vocals), 0.8)
+    page.set_playback_speed(0.75)
+    page.seek_source(str(vocals), 0.4)
+    assert page.has_pending_source_request(vocals)
+    assert not page.has_pending_source_request(original)
+    assert page.current_audio_path == original
+    assert page.player.playbackRate() == 1.0 and page.player.plays == 0
+    _finish(page)
+    assert page.player.plays == 1 and page.player.playbackRate() == 0.75
+    assert page.has_pending_source_request(vocals)
+    assert page.player.position() == 0
+    page._media_status_changed(status.BufferingMedia)
+    assert page.player.position() == 400
+    assert not page.has_pending_source_request(vocals)
+
+
+def test_running_tab_skips_during_buffering_without_restarting_or_replaying_a_stale_seek(tracks, monkeypatch):
+    page, (original, _, _, _) = tracks
+    status = page.player.MediaStatus
+    monkeypatch.setattr(page.player, "mediaStatus", lambda: status.BufferingMedia)
+    page.play_source(str(original), 0.2, 0.75)
+    page.seek_source(str(original), 0.9)
+    assert page.player.position() == 900
+    page.seek_source(str(original), 0.1)
+    assert page.player.position() == 100
+    assert page.player.plays == 1 and page.player.pauses == 0
+    assert page.player.playbackRate() == 0.75
+    seeks = page.player.seeks
+    page._media_status_changed(status.LoadedMedia)
+    assert page.player.seeks == seeks
+    assert not page.has_pending_source_request(original)
+
+
 def test_section_only_plays_on_explicit_button_and_is_shared_across_tracks(tracks):
     page, (_, instrumental, _, _) = tracks
     assert not page.section_button.isEnabled()

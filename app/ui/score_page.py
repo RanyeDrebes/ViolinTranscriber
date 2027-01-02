@@ -142,6 +142,15 @@ class _ScoreRenderThread(QThread):
 class ScorePage(QWidget):
     """Export settings are explicit because detected tempo and meter are proposals."""
 
+    # With an external audio sink the Qt clock can stay in BufferingMedia
+    # for the whole recording, including after a seek.
+    _SEEKABLE_STATUSES = (
+        QMediaPlayer.MediaStatus.LoadedMedia,
+        QMediaPlayer.MediaStatus.BufferingMedia,
+        QMediaPlayer.MediaStatus.BufferedMedia,
+        QMediaPlayer.MediaStatus.EndOfMedia,
+    )
+
     score_changed = Signal(object)
     standalone_playback_requested = Signal()
     playhead_changed = Signal(float)
@@ -160,6 +169,7 @@ class ScorePage(QWidget):
         self._violin_soundfont_path: str | None = None
         self._playback_soundfont_path: str | None = None
         self._pending_seek_ms: int | None = None
+        self._stream_preparing = False
         self._ignore_position_updates_until_play = False
         # Don't open the system audio backend until playback is requested. Some
         # headless and WSL installs have no PulseAudio/PipeWire device at startup.
@@ -497,11 +507,7 @@ class ScorePage(QWidget):
 
     def _start_player(self, player: QMediaPlayer) -> None:
         status = player.mediaStatus()
-        if status not in (
-            QMediaPlayer.MediaStatus.LoadedMedia,
-            QMediaPlayer.MediaStatus.BufferedMedia,
-            QMediaPlayer.MediaStatus.EndOfMedia,
-        ):
+        if status not in self._SEEKABLE_STATUSES:
             # A local render is still decoded asynchronously by Qt. Starting
             # during LoadingMedia used to play the first seconds at 0 before
             # applying the requested seek to an already playing audio stream.
@@ -519,8 +525,11 @@ class ScorePage(QWidget):
         player.play()
 
     def is_rendering_document(self, document: ScoreDocument | None) -> bool:
-        """True while a requested preview is rendering or waiting for media playback."""
-        return document is not None and self._preview_starting_document == document
+        """Keep the tab clock attached while rendering or replacing the audio segment."""
+        return document is not None and (
+            self._preview_starting_document == document
+            or (self._stream_preparing and self._playback_document == document)
+        )
 
     @Slot(object, float)
     def seek_document(self, document: ScoreDocument | None, seconds: float) -> None:
@@ -556,12 +565,8 @@ class ScorePage(QWidget):
                 return
             if is_playing:
                 self._start_player(player)
-        loaded_statuses = (
-            QMediaPlayer.MediaStatus.LoadedMedia,
-            QMediaPlayer.MediaStatus.BufferedMedia,
-            QMediaPlayer.MediaStatus.EndOfMedia,
-        )
-        if player.mediaStatus() in loaded_statuses:
+                return
+        if player.mediaStatus() in self._SEEKABLE_STATUSES:
             self._pending_seek_ms = None
             player.setPosition(position_ms)
         else:
@@ -709,6 +714,7 @@ class ScorePage(QWidget):
         return self._player
 
     def _audio_stream_preparing(self, preparing: bool) -> None:
+        self._stream_preparing = preparing
         if preparing:
             self.status.setText("Audioabschnitt wird für die Wiedergabe vorbereitet …")
         elif self.status.text() == "Audioabschnitt wird für die Wiedergabe vorbereitet …":
@@ -719,7 +725,7 @@ class ScorePage(QWidget):
             self._preview_starting_document = None
             self._play_when_ready = False
             self.status.setText("Die gerenderte Violinvorschau konnte nicht geladen werden.")
-        if status not in (QMediaPlayer.MediaStatus.LoadedMedia, QMediaPlayer.MediaStatus.BufferedMedia):
+        if status not in self._SEEKABLE_STATUSES or status == QMediaPlayer.MediaStatus.EndOfMedia:
             return
         if self._player is None:
             return

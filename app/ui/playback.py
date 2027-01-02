@@ -8,7 +8,7 @@ from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 
 
 class ProcessAudioOutput(QObject):
-    """Volume and mute state for the external Pulse player, without a Qt sink."""
+    """Volume and mute state for an external player, without a Qt sink."""
 
     volumeChanged = Signal(float)
     mutedChanged = Signal(bool)
@@ -48,26 +48,34 @@ def configure_audio_backend() -> None:
 
 
 def selected_audio_backend() -> str:
-    """Use buffered paplay automatically for an interactive WSLg session."""
+    """Prefer the host sound device when Windows interop is available."""
     requested = os.environ.get("VIOLINTRANSCRIBER_AUDIO_BACKEND", "auto").lower()
-    if requested in ("qt", "paplay"):
+    if requested in ("qt", "paplay", "windows"):
         return requested
     if requested not in ("", "auto"):
-        raise ValueError("VIOLINTRANSCRIBER_AUDIO_BACKEND muss 'auto', 'qt' oder 'paplay' sein.")
+        raise ValueError("VIOLINTRANSCRIBER_AUDIO_BACKEND muss 'auto', 'windows', 'qt' oder 'paplay' sein.")
     pulse_server = os.environ.get("PULSE_SERVER", "").removeprefix("unix:")
     if (
         pulse_server == "/mnt/wslg/PulseServer"
         and os.environ.get("QT_QPA_PLATFORM", "").lower() != "offscreen"
         and shutil.which("ffmpeg") is not None
-        and shutil.which("paplay") is not None
     ):
-        return "paplay"
+        if (os.environ.get("WSL_INTEROP") and os.path.exists(os.environ["WSL_INTEROP"])
+                and shutil.which("powershell.exe") and shutil.which("wslpath")):
+            return "windows"
+        if shutil.which("paplay"):
+            return "paplay"
     return "qt"
 
 
 def make_media_player(parent, qt_player_class=QMediaPlayer) -> QMediaPlayer:
-    """Create the selected local Pulse or Qt transport player."""
-    if selected_audio_backend() == "paplay":
+    """Create the selected local transport player."""
+    backend = selected_audio_backend()
+    if backend == "windows":
+        from app.audio.paplay_player import WindowsMediaPlayer
+
+        return WindowsMediaPlayer(parent)
+    if backend == "paplay":
         from app.audio.paplay_player import PaplayMediaPlayer
 
         return PaplayMediaPlayer(parent)
@@ -75,8 +83,8 @@ def make_media_player(parent, qt_player_class=QMediaPlayer) -> QMediaPlayer:
 
 
 def make_audio_output(parent, qt_output_class=QAudioOutput):
-    """Avoid opening Qt's audio device when paplay owns the audible stream."""
-    if selected_audio_backend() == "paplay":
+    """Avoid opening a second audio device for external playback."""
+    if selected_audio_backend() in ("windows", "paplay"):
         return ProcessAudioOutput(parent)
     return qt_output_class(parent)
 

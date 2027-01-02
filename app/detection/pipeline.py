@@ -23,13 +23,16 @@ CancelCheck = Callable[[], bool]
 def detect_notes(
     audio_path: str | Path,
     *,
+    lead_weights: Path | None = None,
     progress: ProgressCallback | None = None,
     cancelled: CancelCheck | None = None,
 ) -> NoteDetectionResult:
-    """Detect a cleaned core line, optional detail track, and alternatives using DSP."""
+    """Run the selected local detector on the active source or stem."""
     source_path = Path(audio_path).expanduser().resolve()
     if not source_path.is_file():
         raise FileNotFoundError(f"Audiodatei fehlt: {source_path}")
+    if lead_weights is not None:
+        return _detect_lead(source_path, lead_weights, progress, cancelled)
     try:
         audio, sample_rate = sf.read(source_path, dtype="float32", always_2d=True)
     except (OSError, RuntimeError) as exc:
@@ -136,6 +139,49 @@ def detect_notes(
         meter_suggestion=tempo.meter_suggestion,
         meter_confidence=tempo.meter_confidence,
         candidates=tuple(candidates),
+    )
+
+
+def _detect_lead(
+    source_path: Path,
+    weights: Path,
+    progress: ProgressCallback | None,
+    cancelled: CancelCheck | None,
+) -> NoteDetectionResult:
+    from app.detection.dettato_match import transcribe_dettato
+    from app.detection.lead_melody import lead_candidates
+
+    info = sf.info(source_path)
+    if info.frames <= 0 or info.samplerate <= 0:
+        raise ValueError("Die Spur enthält keine gültigen Audiodaten.")
+    evidence, _device, samples = transcribe_dettato(
+        source_path, weights, progress=progress, cancelled=cancelled,
+    )
+    if progress:
+        progress(0.73, "Tempo und Notenanfänge der aktiven Spur …")
+    onsets = detect_onsets(samples, 16_000)
+    tempo = estimate_tempo(onsets, info.duration)
+    if progress:
+        progress(0.84, "Hauptmelodie durch die Begleitung verfolgen …")
+    candidates = lead_candidates(
+        evidence, samples, info.duration, tempo.bpm, cancelled=cancelled,
+    )
+    if cancelled and cancelled():
+        raise InterruptedError("Melodieerkennung abgebrochen.")
+    if progress:
+        progress(1.0, "Hauptmelodie analysiert")
+    return NoteDetectionResult(
+        source_path=source_path,
+        sample_rate=info.samplerate,
+        duration_seconds=info.duration,
+        frames_analyzed=len(onsets.frame_times),
+        onset_times=onsets.onset_times,
+        beat_times=tempo.beat_times,
+        tempo_bpm=tempo.bpm,
+        tempo_confidence=tempo.confidence,
+        meter_suggestion=tempo.meter_suggestion,
+        meter_confidence=tempo.meter_confidence,
+        candidates=candidates,
     )
 
 

@@ -141,11 +141,8 @@ class SettingsPage(QWidget):
         paths.setHorizontalSpacing(16)
         paths.setVerticalSpacing(8)
         self.ffmpeg_label = QLabel(which("ffmpeg") or "Nicht gefunden")
-        backend = selected_audio_backend()
-        self.audio_backend_label = QLabel(
-            f"paplay · {os.environ.get('PULSE_LATENCY_MSEC', '200')} ms"
-            if backend == "paplay" else "Qt Multimedia"
-        )
+        self.audio_backend_label = QLabel()
+        self.set_audio_backend(selected_audio_backend())
         self.settings_path_label = QLabel(self.settings.fileName())
         for row, (name, path) in enumerate((
             ("Audioausgabe", self.audio_backend_label),
@@ -166,6 +163,15 @@ class SettingsPage(QWidget):
         self.fps_select.currentIndexChanged.connect(self._save_and_emit)
         self.speed_select.currentIndexChanged.connect(self._save_and_emit)
         self._load_values()
+
+    @Slot(str)
+    def set_audio_backend(self, backend: str) -> None:
+        labels = {
+            "paplay": f"paplay · {os.environ.get('PULSE_LATENCY_MSEC', '200')} ms",
+            "windows": "Windows · lokal",
+            "qt": "Qt Multimedia",
+        }
+        self.audio_backend_label.setText(labels[backend])
 
     def _load_values(self) -> None:
         self.volume_spin.setValue(self.settings.value("audio/volume", 85, type=int))

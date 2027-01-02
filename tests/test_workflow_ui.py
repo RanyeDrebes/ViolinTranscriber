@@ -165,6 +165,9 @@ def test_main_navigation_connects_selected_audio_to_phase_four(tmp_path, monkeyp
             self.tracks: list[dict[str, str]] = []
             self.player = object()
 
+        def summary_for_path(self, path):
+            return load_audio_summary(path)
+
         def project_tracks(self) -> list[dict[str, str]]:
             return self.tracks
 
@@ -200,6 +203,9 @@ def test_main_navigation_connects_selected_audio_to_phase_four(tmp_path, monkeyp
 
         def seek_source(self, _path: str, _position: float) -> None:
             pass
+
+        def has_pending_source_request(self, _path) -> bool:
+            return False
 
         def set_playback_speed(self, _speed: float) -> None:
             pass
@@ -277,8 +283,34 @@ def test_main_navigation_connects_selected_audio_to_phase_four(tmp_path, monkeyp
     assert window.stack.currentIndex() == 4
     assert window.note_editor_page.sequence is not None
     assert window.violin_arrangement_page.sequence is window.note_editor_page.sequence
-    window._navigate(window.navigation.item(5))
-    window.violin_arrangement_page.calculate_button.click()
+    # Exercise the lead detector's direct handoff with an isolated model response.
+    from app.detection.dettato_match import DettatoEvent
+
+    detector = window.note_detection_page
+    monkeypatch.setattr("app.ui.note_detection_page.find_spec", lambda package: True)
+    monkeypatch.setattr(detector.lead_store, "has_local_files", lambda: True)
+    monkeypatch.setattr(detector.lead_store, "ensure_installed", lambda **kwargs: tmp_path)
+    monkeypatch.setattr(
+        "app.detection.dettato_match.transcribe_dettato",
+        lambda *args, **kwargs: (
+            (DettatoEvent(0.1, 0.4, 69, 0.95, False), DettatoEvent(0.1, 0.4, 39, 0.88, False)),
+            "cpu", np.zeros(16000),
+        ),
+    )
+    window._show_page(3)
+    detector.method_select.setCurrentIndex(detector.method_select.findData("lead"))
+    detector.detect_button.click()
+    deadline = time.monotonic() + 5.0
+    while detector._thread is not None and time.monotonic() < deadline:
+        app.processEvents()
+        time.sleep(0.005)
+    app.processEvents()
+    assert detector._thread is None and detector.violin_button.isEnabled(), detector.status.text()
+    assert detector.candidate_select.currentText().startswith("Hauptmelodie")
+    detector.violin_button.click()
+    assert window.stack.currentIndex() == 5
+    assert window.violin_arrangement_page.sequence.source_path == source_path
+    assert window.violin_arrangement_page.sequence is window.note_editor_page.sequence
     deadline = time.monotonic() + 5.0
     while window.violin_arrangement_page._fingering_thread is not None and time.monotonic() < deadline:
         app.processEvents()
@@ -288,6 +320,8 @@ def test_main_navigation_connects_selected_audio_to_phase_four(tmp_path, monkeyp
     assert window.violin_arrangement_page.table.rowCount() == 1
     assert window.score_page.document is not None
     assert window.score_page.document.notes[0].midi_note == 69
+    assert window.score_page.document.notes[0].finger is not None
+    assert window.score_page.document.notes[0].string is not None
     assert window.tablature_page.document is window.score_page.document
     assert window.playalong_page.document is window.score_page.document
     window.score_page.playhead_changed.emit(0.23)
@@ -329,6 +363,7 @@ def test_main_navigation_connects_selected_audio_to_phase_four(tmp_path, monkeyp
     project_path = save_project(tmp_path / "workflow.vtranscriber", state, assets)
     saved_bundle = load_project(project_path)
     window._apply_project_state(saved_bundle)
+    assert window.note_detection_page.candidate_select.currentText().startswith("Hauptmelodie")
     assert window.note_editor_page.sequence is not None
     assert window.note_editor_page.sequence.events[0].midi_note == 69
     assert window.violin_arrangement_page.result is not None

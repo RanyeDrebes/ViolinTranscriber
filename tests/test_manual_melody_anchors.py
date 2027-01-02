@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import sys
 from types import ModuleType, SimpleNamespace
 
@@ -39,6 +40,26 @@ def test_model_timing_is_clipped_around_unchanged_manual_anchor(tmp_path):
     assert kept[2][1].start_seconds == 1.0
     NoteSequence(sequence.source_path, sequence.sample_rate, sequence.duration_seconds,
                  tuple(note for _index, note in kept))
+
+
+def test_dettato_insertions_are_only_suggested_when_confident_and_in_a_gap():
+    arranged = (
+        NoteEvent("first", 60, 0.0, 0.5),
+        NoteEvent("last", 64, 1.0, 1.5),
+    )
+    evidence = (
+        dettato_match.DettatoEvent(0.55, 0.85, 62, 0.91, True),
+        dettato_match.DettatoEvent(0.20, 0.35, 67, 0.94, True),
+        dettato_match.DettatoEvent(0.55, 0.85, 65, 0.72, True),
+        dettato_match.DettatoEvent(0.55, 0.85, 21, 0.96, True),
+        dettato_match.DettatoEvent(0.55, 0.85, 62, 0.99, False),
+    )
+
+    suggestions = dettato_match._suggest_insertions(
+        evidence, arranged, duration_seconds=2.0, minimum_duration_seconds=0.12,
+    )
+
+    assert suggestions == (evidence[0],)
 
 
 def test_basic_pitch_keeps_manual_note_despite_conflicting_model_pitch(tmp_path, monkeypatch):
@@ -103,6 +124,7 @@ def test_dettato_keeps_manual_note_when_model_misses_it(tmp_path, monkeypatch):
     result = dettato_match.match_sequence_with_dettato(
         sequence, tmp_path / "unused-weights", minimum_duration_seconds=0.12,
     )
+    assert os.environ["DETTATO_WEIGHTS"] == "before-test"
     assert result.source_indices == (0, 1)
     assert tuple(note.note_id for note in result.sequence.events) == ("first", "anchor")
     assert result.sequence.events[1] is sequence.events[1]
@@ -110,3 +132,21 @@ def test_dettato_keeps_manual_note_when_model_misses_it(tmp_path, monkeypatch):
     assert result.matched_notes == 1
     assert result.kept_unconfirmed_notes == 1
     assert result.candidate.score == 1 / 3
+
+
+def test_dettato_melody_corrects_only_supported_unambiguous_inner_notes(tmp_path):
+    sequence = NoteSequence(tmp_path / "guide.wav", 16000, 2.0, (
+        NoteEvent("a", 68, 0.0, 0.5, is_manual=True),
+        NoteEvent("b", 56, 0.5, 1.0),
+        NoteEvent("c", 72, 1.0, 1.5),
+    ))
+    lead = dettato_match.DettatoEvent(0.5, 1.0, 70, 0.97, False)
+    bass = dettato_match.DettatoEvent(0.5, 1.0, 55, 0.99, False)
+    conflict = dettato_match.DettatoEvent(0.5, 1.0, 71, 0.96, False)
+    last = dettato_match.DettatoEvent(1.0, 1.5, 72, 0.97, False)
+    fixed = [(2, last, 72, 0.95)]
+    result = dettato_match._follow_melody(sequence, (bass, lead, last), fixed, 0.12, None)
+    assert [(i, pitch) for i, _, pitch, _ in result] == [(1, 70), (2, 72)]
+    assert dettato_match._follow_melody(sequence, (lead, conflict, last), fixed, 0.12, None) == fixed
+    assert dettato_match._follow_melody(sequence, (bass, last), fixed, 0.12, None) == fixed
+    assert dettato_match._follow_melody(sequence, (lead,), [], 0.12, None) == []

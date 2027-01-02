@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import tempfile
+from threading import Lock
 from typing import Callable
 from urllib.request import Request, urlopen
 
@@ -59,6 +60,11 @@ ProgressCallback = Callable[[float, str], None]
 CancelCheck = Callable[[], bool]
 
 
+# Both UI workers load from the same package, which reads its model path from
+# the process environment. Avoid changing another worker's path as it loads.
+_MODEL_LOAD_LOCK = Lock()
+
+
 class DettatoError(RuntimeError):
     """The local Dettato model could not run or reconcile a melody."""
 
@@ -90,6 +96,7 @@ class DettatoMatch:
     source_indices: tuple[int, ...]
     sequence: NoteSequence
     model_inserted_notes: int
+    suggested_notes: tuple[DettatoEvent, ...]
 
 
 class DettatoModelStore:
@@ -124,6 +131,13 @@ class DettatoModelStore:
             and config.get("stage") == model["config_stage"]
             and config.get("params") == model["config_parameters"]
             and all(_config_value_matches(config, key, value) for key, value in model["config_checks"].items())
+        )
+
+    def has_local_files(self) -> bool:
+        """Fast UI availability check. The worker verifies hashes before inference."""
+        return all(
+            (self.directory / model["folder"] / name).is_file()
+            for model in DETTATO_MODELS for name in ("config.json", "model.safetensors")
         )
 
     def is_installed(self) -> bool:
@@ -254,33 +268,18 @@ def _config_value_matches(config: dict[str, object], key: str, expected: object)
     return actual == expected
 
 
-def match_sequence_with_dettato(
-    sequence: NoteSequence,
+def transcribe_dettato(
+    source_path: Path,
     weights_directory: str | Path,
     *,
-    minimum_duration_seconds: float = 0.08,
     progress: ProgressCallback | None = None,
     cancelled: CancelCheck | None = None,
-) -> DettatoMatch:
-    """Repair the audio evidence, then retain only notes aligned to this arrangement.
-
-    Dettato's repairer receives neighboring notes, beat phase and note-level
-    transcriber evidence. Model-added notes are reported but are not inserted
-    into the user's existing violin line in this conservative cleanup pass.
-    """
-    if not sequence.events:
-        raise DettatoError("Das Geigenarrangement enthält keine Noten zum Prüfen.")
-    if not 0.03 <= minimum_duration_seconds <= 0.30:
-        raise ValueError("Die Mindestnotenlänge muss zwischen 30 und 300 ms liegen.")
+) -> tuple[tuple[DettatoEvent, ...], str, np.ndarray]:
+    """Get all pitched events and the model's 16 kHz waveform before voice selection."""
     if cancelled and cancelled():
-        raise InterruptedError("Dettato-Abgleich abgebrochen.")
-
-    source_path = sequence.source_path
-    if not source_path.is_file():
-        raise FileNotFoundError(f"Audiodatei fehlt: {source_path}")
+        raise InterruptedError("Dettato-Analyse abgebrochen.")
     if progress:
         progress(0.03, "Dettato bereitet die lokale Audioanalyse vor …")
-    os.environ["DETTATO_WEIGHTS"] = str(Path(weights_directory).expanduser().resolve())
     try:
         import torch
         from dettato.audio import load
@@ -301,17 +300,59 @@ def match_sequence_with_dettato(
 
     if progress:
         progress(0.10, f"Dettato lädt die Notenmodelle auf {device.upper()} …")
-    transcriber = Transcriber.from_pretrained(device)
-    if cancelled and cancelled():
-        raise InterruptedError("Dettato-Abgleich abgebrochen.")
-    repairer = EvidenceRepairer.from_pretrained(device)
+    with _MODEL_LOAD_LOCK:
+        previous_directory = os.environ.get("DETTATO_WEIGHTS")
+        try:
+            os.environ["DETTATO_WEIGHTS"] = str(Path(weights_directory).expanduser().resolve())
+            transcriber = Transcriber.from_pretrained(device)
+            if cancelled and cancelled():
+                raise InterruptedError("Dettato-Abgleich abgebrochen.")
+            repairer = EvidenceRepairer.from_pretrained(device)
+        finally:
+            if previous_directory is None:
+                os.environ.pop("DETTATO_WEIGHTS", None)
+            else:
+                os.environ["DETTATO_WEIGHTS"] = previous_directory
     audio = load(str(source_path)).at(16_000)
     if progress:
         progress(0.22, "Dettato erkennt Noten, Notenenden und musikalische Nachbarschaft …")
-    repaired, _original, info = repairer(transcriber, audio)
+    repaired, _original, _info = repairer(transcriber, audio)
     if cancelled and cancelled():
         raise InterruptedError("Dettato-Abgleich abgebrochen.")
     evidence = _read_events(repaired)
+    return evidence, device, audio
+
+
+def match_sequence_with_dettato(
+    sequence: NoteSequence,
+    weights_directory: str | Path,
+    *,
+    minimum_duration_seconds: float = 0.08,
+    follow_melody: bool = False,
+    progress: ProgressCallback | None = None,
+    cancelled: CancelCheck | None = None,
+) -> DettatoMatch:
+    """Repair the audio evidence, then retain only notes aligned to this arrangement.
+
+    Dettato's repairer receives neighboring notes, beat phase and note-level
+    transcriber evidence. Strong model-added notes in unoccupied gaps are
+    returned as reviewable suggestions; they never alter the arrangement on
+    their own.
+    """
+    if not sequence.events:
+        raise DettatoError("Das Geigenarrangement enthält keine Noten zum Prüfen.")
+    if not 0.03 <= minimum_duration_seconds <= 0.30:
+        raise ValueError("Die Mindestnotenlänge muss zwischen 30 und 300 ms liegen.")
+    if cancelled and cancelled():
+        raise InterruptedError("Dettato-Abgleich abgebrochen.")
+
+    source_path = sequence.source_path
+    if not source_path.is_file():
+        raise FileNotFoundError(f"Audiodatei fehlt: {source_path}")
+    evidence, device, _samples = transcribe_dettato(
+        source_path, weights_directory, progress=progress, cancelled=cancelled,
+    )
+    del _samples
     if not evidence and not any(note.is_manual for note in sequence.events):
         raise DettatoError("Dettato hat keine stabilen Noten im Audio gefunden.")
     proposals = _align_melody_in_order(
@@ -322,6 +363,10 @@ def match_sequence_with_dettato(
         progress=progress,
     )
 
+    if follow_melody:
+        proposals = _follow_melody(
+            sequence, evidence, proposals, minimum_duration_seconds, cancelled,
+        )
     proposals = _remove_brief_melodic_outliers(proposals, sequence)
     accepted: dict[int, NoteEvent] = {}
     for index, model_event, chosen_pitch, alignment_score in proposals:
@@ -352,6 +397,12 @@ def match_sequence_with_dettato(
             "Das bisherige Arrangement bleibt erhalten."
         )
     output_events = tuple(note for _index, note in kept)
+    suggested_notes = _suggest_insertions(
+        evidence,
+        output_events,
+        duration_seconds=sequence.duration_seconds,
+        minimum_duration_seconds=minimum_duration_seconds,
+    )
     source_indices = tuple(index for index, _note in kept)
     matched = sum(
         index in accepted and note.midi_note == sequence.events[index].midi_note
@@ -390,7 +441,7 @@ def match_sequence_with_dettato(
     return DettatoMatch(
         source_path=source_path,
         candidate=candidate,
-        model_version=DETTATO_VERSION,
+        model_version=DETTATO_VERSION + (" · Melodielinie" if follow_melody else ""),
         execution_provider=device,
         matched_notes=matched,
         corrected_notes=corrected,
@@ -400,7 +451,47 @@ def match_sequence_with_dettato(
         source_indices=source_indices,
         sequence=updated_sequence,
         model_inserted_notes=inserted_count,
+        suggested_notes=suggested_notes,
     )
+
+
+def _suggest_insertions(
+    evidence: tuple[DettatoEvent, ...],
+    arranged: tuple[NoteEvent, ...],
+    *,
+    duration_seconds: float,
+    minimum_duration_seconds: float,
+    minimum_confidence: float = 0.78,
+) -> tuple[DettatoEvent, ...]:
+    """Keep high-confidence Dettato insertions that fit empty melody gaps.
+
+    This is deliberately a proposal list, not automatic transcription. Dense
+    accompaniment can also produce valid notes, so each insertion must be
+    approved in the arrangement view.
+    """
+    suggestions: list[DettatoEvent] = []
+    for event in evidence:
+        if (
+            not event.inserted
+            or event.confidence < minimum_confidence
+            or event.duration_seconds < minimum_duration_seconds
+            or event.start_seconds < 0
+            or event.end_seconds > duration_seconds + 1e-6
+            or not _is_playable(event.midi_note)
+        ):
+            continue
+        if any(
+            min(event.end_seconds, note.end_seconds) - max(event.start_seconds, note.start_seconds) > 1e-7
+            for note in arranged
+        ):
+            continue
+        if any(
+            min(event.end_seconds, item.end_seconds) - max(event.start_seconds, item.start_seconds) > 1e-7
+            for item in suggestions
+        ):
+            continue
+        suggestions.append(event)
+    return tuple(sorted(suggestions, key=lambda event: (event.start_seconds, event.midi_note)))
 
 
 def _read_events(notes: dict[str, object]) -> tuple[DettatoEvent, ...]:
@@ -582,6 +673,74 @@ def _alignment_score(
     if score < 0.58:
         return None
     return score, chosen_pitch
+
+
+def _follow_melody(
+    sequence: NoteSequence,
+    evidence: tuple[DettatoEvent, ...],
+    aligned: list[tuple[int, DettatoEvent, int, float]],
+    minimum_duration: float,
+    cancelled: CancelCheck | None,
+) -> list[tuple[int, DettatoEvent, int, float]]:
+    """Review unsupported pitches between two independently supported neighbors.
+
+    Use the original guide's timing, never a free-running chain of corrections.
+    A chord tone may be very confident. Require a clear winner on both timing
+    and melodic continuity and keep ambiguous intervals for manual review.
+    """
+    supported = {
+        index: pitch for index, _, pitch, score in aligned if score >= 0.75
+    }
+    supported.update({i: n.midi_note for i, n in enumerate(sequence.events) if n.is_manual})
+    starts = [event.start_seconds for event in evidence]
+    used = {event for _, event, _, _ in aligned}
+    result = list(aligned)
+    assigned = {index for index, _, _, _ in aligned}
+    for index in range(1, len(sequence.events) - 1):
+        if cancelled and cancelled():
+            raise InterruptedError("Dettato-Abgleich abgebrochen.")
+        if (index in assigned or sequence.events[index].is_manual
+                or index - 1 not in supported or index + 1 not in supported):
+            continue
+        left, note, right = sequence.events[index - 1:index + 2]
+        if note.duration_seconds < minimum_duration:
+            continue
+        if note.start_seconds - left.end_seconds > 0.30 or right.start_seconds - note.end_seconds > 0.30:
+            continue
+        before, after = supported[index - 1], supported[index + 1]
+        if abs(before - after) > 7:
+            continue
+        tolerance = min(0.10, note.duration_seconds * 0.35)
+        first = bisect_left(starts, note.start_seconds - tolerance)
+        last = bisect_right(starts, note.start_seconds + tolerance)
+        candidates: dict[int, tuple[float, DettatoEvent]] = {}
+        for event in evidence[first:last]:
+            pitch = event.midi_note
+            if (event.inserted or event in used or event.confidence < 0.82
+                    or event.start_seconds < 0 or event.end_seconds > sequence.duration_seconds
+                    or event.duration_seconds < minimum_duration or not _is_playable(pitch)
+                    or abs(pitch - note.midi_note) in (0, 12)):
+                continue
+            movement = abs(pitch - before) + abs(pitch - after)
+            if movement > abs(before - after) + 4 or max(abs(pitch - before), abs(pitch - after)) > 5:
+                continue
+            overlap = min(event.end_seconds, note.end_seconds) - max(event.start_seconds, note.start_seconds)
+            coverage = overlap / max(note.duration_seconds, event.duration_seconds)
+            if coverage < 0.65:
+                continue
+            attack = 1 - abs(event.start_seconds - note.start_seconds) / tolerance
+            score = 0.45 * event.confidence + 0.30 * coverage + 0.15 * attack + 0.10 * (1 - movement / 12)
+            if pitch not in candidates or score > candidates[pitch][0]:
+                candidates[pitch] = score, event
+        ranked = sorted(candidates.values(), key=lambda pair: (-pair[0], pair[1].midi_note))
+        if not ranked or ranked[0][0] < 0.80:
+            continue
+        if len(ranked) > 1 and ranked[0][0] - ranked[1][0] < 0.08:
+            continue
+        score, event = ranked[0]
+        used.add(event)
+        result.append((index, event, event.midi_note, score))
+    return sorted(result, key=lambda proposal: proposal[0])
 
 
 def _remove_brief_melodic_outliers(

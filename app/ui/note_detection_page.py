@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+from importlib.util import find_spec
 from pathlib import Path
 
-from PySide6.QtCore import QRectF, QThread, Qt, Signal, Slot
+from PySide6.QtCore import QRectF, QStandardPaths, QThread, Qt, Signal, Slot
 from PySide6.QtGui import QColor, QPainter
 from PySide6.QtWidgets import (
     QComboBox,
@@ -23,6 +24,7 @@ from PySide6.QtWidgets import (
 )
 
 from app.audio.loader import AudioSummary
+from app.detection.dettato_match import DETTATO_DOWNLOAD_BYTES_APPROX, DettatoModelStore
 from app.detection.models import MelodyCandidate, NoteDetectionResult
 from app.detection.pipeline import detect_notes
 from app.ui.design import ElidedLabel, EmptyState, icon
@@ -33,15 +35,26 @@ class _NoteDetectionThread(QThread):
     completed = Signal(object)
     failed = Signal(str, str)
 
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, store: DettatoModelStore | None, approved: bool) -> None:
         super().__init__()
         self.path = path
+        self.store = store
+        self.approved = approved
 
     def run(self) -> None:
         try:
+            weights = None
+            if self.store:
+                weights = self.store.ensure_installed(
+                    approved=self.approved,
+                    progress=lambda fraction, label: self.progress_changed.emit(0.10 * fraction, label),
+                    cancelled=self.isInterruptionRequested,
+                )
+            offset = 0.10 if self.store else 0.0
             result = detect_notes(
                 self.path,
-                progress=lambda fraction, label: self.progress_changed.emit(fraction, label),
+                lead_weights=weights,
+                progress=lambda fraction, label: self.progress_changed.emit(offset + (1 - offset) * fraction, label),
                 cancelled=self.isInterruptionRequested,
             )
             self.completed.emit(result)
@@ -114,6 +127,7 @@ class _MelodyOverview(QWidget):
 class NoteDetectionPage(QWidget):
     import_requested = Signal()
     editor_requested = Signal(object, object)
+    violin_requested = Signal(object, object)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -135,6 +149,20 @@ class NoteDetectionPage(QWidget):
         titles.addWidget(title)
         titles.addWidget(self.subtitle)
         header.addLayout(titles, 1)
+        data = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.AppLocalDataLocation)
+        self.lead_store = DettatoModelStore(Path(data) / "models" / "dettato")
+        self.method_select = QComboBox()
+        self.method_select.setAccessibleName("Erkennungsmethode")
+        self.method_select.addItem("Hauptmelodie · Dettato", "lead")
+        self.method_select.addItem("Klassische Analyse", "dsp")
+        if find_spec("dettato") is None or not self.lead_store.has_local_files():
+            self.method_select.setCurrentIndex(1)
+        self.method_select.setToolTip(
+            "Hauptmelodie verfolgt eine Sololinie durch Akkorde und Begleitung. "
+            "Die klassische Analyse liefert mehrere Tonhöhenverläufe ohne Modell."
+        )
+        self.method_select.hide()
+        header.addWidget(self.method_select)
         self.detect_button = QPushButton("Melodie erkennen")
         self.detect_button.setObjectName("primaryButton")
         self.detect_button.setIcon(icon("detection", "#1a1230"))
@@ -157,8 +185,9 @@ class NoteDetectionPage(QWidget):
         self.empty.action.clicked.connect(self.import_requested)
         root.addWidget(self.empty, 1)
         self.ready_text = (
-            "Nach der Erkennung kannst du eine Melodie auswählen und im Noteneditor bearbeiten. "
-            "Bei dichter Begleitung vergleiche besonders die bewegte Oberstimme mit der Aufnahme."
+            "Wähle die Spur mit der gesuchten Melodie. Für Gesang als Geigenstimme eignet sich die "
+            "Gesangsspur, für eine Instrumentalmelodie die Instrumentalspur. "
+            "Bei dichter Begleitung vergleiche die vorgeschlagenen Stimmen."
         )
         self.ready = EmptyState("music", "Melodielinien vergleichen", self.ready_text)
         self.ready.hide()
@@ -200,17 +229,23 @@ class NoteDetectionPage(QWidget):
         )
         self.candidate_select.setEnabled(False)
         self.candidate_select.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
-        self.candidate_select.setMinimumContentsLength(12)
+        self.candidate_select.setMinimumContentsLength(18)
         self.candidate_select.currentIndexChanged.connect(self._show_candidate)
         selection.addWidget(self.candidate_select, 1)
-        self.candidate_details = QLabel()
+        self.candidate_details = ElidedLabel()
         self.candidate_details.setObjectName("mutedText")
+        self.candidate_details.setMinimumWidth(75)
         selection.addWidget(self.candidate_details)
         self.open_editor_button = QPushButton("Im Noteneditor öffnen")
         self.open_editor_button.setIcon(icon("arrow-right"))
         self.open_editor_button.setEnabled(False)
         self.open_editor_button.clicked.connect(self._open_editor)
         selection.addWidget(self.open_editor_button)
+        self.violin_button = QPushButton("Für Geige arrangieren")
+        self.violin_button.setIcon(icon("violin"))
+        self.violin_button.setEnabled(False)
+        self.violin_button.clicked.connect(self._arrange_violin)
+        selection.addWidget(self.violin_button)
         melody.addLayout(selection)
         self.contour = _MelodyOverview()
         melody.addWidget(self.contour)
@@ -252,6 +287,7 @@ class NoteDetectionPage(QWidget):
             f"{summary.path}  ·  {summary.sample_rate / 1000:g} kHz  ·  {summary.duration_seconds:.1f} s"
         )
         self.empty.hide()
+        self.method_select.show()
         self.ready.setVisible(self._result is None or not self._result.candidates)
         self.detect_button.setVisible(self._thread is None)
         self.detect_button.setEnabled(self._thread is None)
@@ -268,7 +304,29 @@ class NoteDetectionPage(QWidget):
         if self._thread is not None:
             self._pending_summary = self._summary
             return
+        store = self.lead_store if self.method_select.currentData() == "lead" else None
+        approved = False
+        if store is not None:
+            if find_spec("dettato") is None:
+                QMessageBox.information(
+                    self, "Dettato installieren",
+                    "Aktiviere die lokale KI-Laufzeit und starte die App neu:\n"
+                    "uv sync --extra dev --extra separation-cpu --extra transcription-dettato",
+                )
+                return
+            if not store.has_local_files():
+                answer = QMessageBox.question(
+                    self, "Lokale Melodieerkennung",
+                    f"Dettato und Evidence Repairer (ca. {DETTATO_DOWNLOAD_BYTES_APPROX / 1e6:.0f} MB, "
+                    "Apache-2.0) laden und prüfen? Die Aufnahme bleibt lokal.",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.No,
+                )
+                if answer != QMessageBox.StandardButton.Yes:
+                    return
+                approved = True
         self._clear_result()
+        self.method_select.setEnabled(False)
         self.ready.description.setText("Tonhöhen und Notenanfänge werden ermittelt …")
         self.status.setText("Erkennung läuft …")
         self.progress.setValue(0)
@@ -277,7 +335,7 @@ class NoteDetectionPage(QWidget):
         self.detect_button.hide()
         self.cancel_button.show()
         self.cancel_button.setEnabled(True)
-        thread = _NoteDetectionThread(self._summary.path)
+        thread = _NoteDetectionThread(self._summary.path, store, approved)
         thread.progress_changed.connect(self._on_progress)
         thread.completed.connect(self._on_completed)
         thread.failed.connect(self._on_failed)
@@ -307,7 +365,7 @@ class NoteDetectionPage(QWidget):
         return result.tempo_bpm, result.tempo_confidence, result.meter_suggestion, result.meter_confidence
 
     def restore_project_result(self, result: NoteDetectionResult, selected_index: int = 0) -> None:
-        """Restore a previously saved classical detection result without rerunning DSP."""
+        """Restore a saved detection result without rerunning analysis."""
         if self._summary is None or self._summary.path != result.source_path:
             raise ValueError("Das gespeicherte Notenergebnis gehört nicht zur aktiven Audiospur.")
         self._result = result
@@ -330,6 +388,11 @@ class NoteDetectionPage(QWidget):
             return
         self._result = result
         self._show_result(result)
+        if self.method_select.currentData() == "lead" and result.candidates:
+            self.status.setText(
+                "Hauptmelodie ausgewählt · Vergleiche bei dichter Begleitung die Stimmen im Auswahlfeld. "
+                "Für Geige arrangieren berechnet Saiten und Fingersätze der gewählten Linie."
+            )
 
     @Slot(str, str)
     def _on_failed(self, path: str, message: str) -> None:
@@ -342,10 +405,13 @@ class NoteDetectionPage(QWidget):
         if self.sender() is self._thread:
             self._thread = None
         self.cancel_button.hide()
+        self.method_select.setEnabled(True)
         self.detect_button.show()
         self.progress.setVisible(False)
         self.detect_button.setEnabled(self._summary is not None)
-        self.open_editor_button.setEnabled(self._summary is not None and self._candidate is not None)
+        ready = bool(self._summary and self._candidate and self._candidate.notes)
+        self.open_editor_button.setEnabled(ready)
+        self.violin_button.setEnabled(ready)
         pending = self._pending_summary
         self._pending_summary = None
         if pending is not None and self._summary == pending:
@@ -397,8 +463,12 @@ class NoteDetectionPage(QWidget):
     def _render_candidate(self, candidate: MelodyCandidate) -> None:
         self._candidate = candidate
         self.contour.set_candidate(candidate, self._result.duration_seconds if self._result else 0)
-        self.open_editor_button.setEnabled(self._summary is not None)
-        if candidate.label.startswith("KI-Abgleich"):
+        ready = bool(self._summary and candidate.notes and self._thread is None)
+        self.open_editor_button.setEnabled(ready)
+        self.violin_button.setEnabled(ready)
+        if candidate.label.startswith(("Hauptmelodie", "Oberstimme ·", "Mittlere Stimme ·")):
+            self.candidate_details.setText(f"{len(candidate.notes)} Noten · Dettato · Stimmenwahl")
+        elif candidate.label.startswith("KI-Abgleich"):
             self.candidate_details.setText(f"KI-korrigiert · {len(candidate.notes)} Noten · Abgleich {candidate.score:.0%}")
         elif candidate.label.startswith("Bewegte"):
             self.candidate_details.setText(
@@ -442,6 +512,7 @@ class NoteDetectionPage(QWidget):
         self.candidate_select.clear()
         self.candidate_select.setEnabled(False)
         self.open_editor_button.setEnabled(False)
+        self.violin_button.setEnabled(False)
         self.note_table.setRowCount(0)
         self.candidate_details.setText("Noch keine Noten erkannt.")
         for key in self.metric_labels:
@@ -453,6 +524,11 @@ class NoteDetectionPage(QWidget):
         minutes, remainder = divmod(total_milliseconds, 60_000)
         whole_seconds, milliseconds = divmod(remainder, 1000)
         return f"{minutes:02}:{whole_seconds:02}.{milliseconds:03}"
+
+    @Slot()
+    def _arrange_violin(self) -> None:
+        if self._summary is not None and self._candidate is not None and self._thread is None:
+            self.violin_requested.emit(self._summary, self._candidate)
 
     @Slot()
     def _open_editor(self) -> None:
